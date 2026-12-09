@@ -1,0 +1,16 @@
+[package]
+name = "codacy-lathe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/codacy.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Until lathe_extension_api 0.2.0-alpha.2 is on crates.io, this builds only
+# next to a Lathe checkout at ../../lathe.
+lathe_extension_api = { path = "../../lathe/crates/lathe_extension_api" }
+zed_extension_api = "0.7.0"

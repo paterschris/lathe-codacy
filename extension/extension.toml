@@ -1,0 +1,46 @@
+id = "codacy-lathe"
+name = "Codacy for Lathe"
+version = "0.1.0"
+schema_version = 1
+authors = ["Chris Paterson"]
+description = "Runs Codacy CLI analysis on files as you open and save them, and shows the results as diagnostics. Not affiliated with Codacy."
+repository = "https://github.com/paterschris/lathe-codacy"
+requires = ["lathe"]
+lathe_capabilities = ["diagnostics:read", "ui:views"]
+
+# codacy-cli picks the tools for each file itself, so the server is attached to
+# every language its tools cover; files it has no tool for are skipped quickly.
+[language_servers.codacy]
+name = "Codacy"
+languages = [
+    "C",
+    "CSharp",
+    "C++",
+    "CSS",
+    "Dart",
+    "Docker Compose",
+    "Dockerfile",
+    "Go",
+    "HCL",
+    "HTML",
+    "Java",
+    "JavaScript",
+    "JSON",
+    "JSONC",
+    "Kotlin",
+    "Markdown",
+    "PHP",
+    "Python",
+    "Ruby",
+    "Rust",
+    "Scala",
+    "Shell Script",
+    "Swift",
+    "Terraform",
+    "Terraform Vars",
+    "TOML",
+    "TSX",
+    "TypeScript",
+    "Vue.js",
+    "YAML",
+]

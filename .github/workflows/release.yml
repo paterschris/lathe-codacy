@@ -1,0 +1,48 @@
+name: Release codacy-lsp
+
+# Push a tag like v0.1.0. The extension downloads the asset matching its
+# platform from the latest release, so asset names must stay
+# codacy-lsp-<target>.tar.gz with the binary at the archive root.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --manifest-path server/Cargo.toml
+        if: matrix.target != 'x86_64-apple-darwin'
+      - run: cargo build --release --manifest-path server/Cargo.toml --target ${{ matrix.target }}
+      - run: tar -czf codacy-lsp-${{ matrix.target }}.tar.gz -C server/target/${{ matrix.target }}/release codacy-lsp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codacy-lsp-${{ matrix.target }}
+          path: codacy-lsp-${{ matrix.target }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes codacy-lsp-*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
