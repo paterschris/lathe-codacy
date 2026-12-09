@@ -354,7 +354,7 @@ pub fn register() -> lathe::Result<()> {
             reload(&mut panel);
             redraw(&panel)
         }
-    });
+    })?;
 
     lathe::on_surface_event({
         let panel = panel.clone();
