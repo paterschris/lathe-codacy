@@ -11,8 +11,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # 0.2 is an alpha that can change between releases, so pin it exactly.
-# Until 0.2.0-alpha.3 (agent threads) is on crates.io, this builds only next
-# to a Lathe checkout at ../../lathe.
 lathe_extension_api = "=0.2.0-alpha.3"
 zed_extension_api = "0.7.0"
 flate2 = "1"
