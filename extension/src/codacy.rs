@@ -15,10 +15,23 @@ struct CodacyExtension {
     cli_binary: Option<String>,
 }
 
+/// The `codacy-lsp` release this build of the extension is made for. A newer
+/// server can change what the extension relies on, such as its commands or
+/// settings, so the extension never picks up a server built for another
+/// version of it.
+const SERVER_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+/// Which release of a repository to download from.
+enum Release {
+    Latest,
+    Tag(&'static str),
+}
+
 /// A binary published as a `.tar.gz` asset on GitHub releases, unpacked into
 /// `<prefix>-<version>/` in the extension's work directory.
 struct ReleaseBinary {
     repository: &'static str,
+    release: Release,
     binary: &'static str,
     prefix: &'static str,
     asset_name: fn(version: &str, os: zed::Os, architecture: zed::Architecture) -> Result<String>,
@@ -26,6 +39,7 @@ struct ReleaseBinary {
 
 const SERVER_RELEASE: ReleaseBinary = ReleaseBinary {
     repository: SERVER_REPOSITORY,
+    release: Release::Tag(SERVER_TAG),
     binary: SERVER_BINARY,
     prefix: SERVER_BINARY,
     asset_name: |_, os, architecture| {
@@ -45,6 +59,8 @@ const SERVER_RELEASE: ReleaseBinary = ReleaseBinary {
 
 const CLI_RELEASE: ReleaseBinary = ReleaseBinary {
     repository: CLI_REPOSITORY,
+    // Codacy's own codacy-cli wrapper always runs the latest release too.
+    release: Release::Latest,
     binary: CLI_BINARY,
     prefix: CLI_BINARY,
     // Matches the names codacy-cli's own install script downloads.
@@ -70,26 +86,45 @@ fn windows_unsupported() -> String {
 
 impl ReleaseBinary {
     /// Returns the path of the binary relative to the extension's work
-    /// directory, downloading the latest release when it isn't there yet.
+    /// directory, downloading its release when it isn't there yet.
     fn install(&self, language_server_id: &LanguageServerId) -> Result<String> {
-        zed::set_language_server_installation_status(
-            language_server_id,
-            &zed::LanguageServerInstallationStatus::CheckingForUpdate,
-        );
-        let release = match zed::latest_github_release(
-            self.repository,
-            zed::GithubReleaseOptions {
-                require_assets: true,
-                pre_release: false,
-            },
-        ) {
-            Ok(release) => release,
-            // Offline or rate limited: keep using whatever was downloaded
-            // before rather than failing to start.
-            Err(error) => {
-                return self
-                    .existing_install()
-                    .ok_or_else(|| format!("checking {} for a release: {error}", self.repository));
+        let release = match self.release {
+            Release::Tag(tag) => {
+                // A tagged release never changes, so a copy on disk is
+                // current and needs no network.
+                let binary_path = format!("{}-{tag}/{}", self.prefix, self.binary);
+                if is_file(&binary_path) {
+                    return Ok(binary_path);
+                }
+                zed::set_language_server_installation_status(
+                    language_server_id,
+                    &zed::LanguageServerInstallationStatus::CheckingForUpdate,
+                );
+                zed::github_release_by_tag_name(self.repository, tag).map_err(|error| {
+                    format!("finding release {tag} of {}: {error}", self.repository)
+                })?
+            }
+            Release::Latest => {
+                zed::set_language_server_installation_status(
+                    language_server_id,
+                    &zed::LanguageServerInstallationStatus::CheckingForUpdate,
+                );
+                match zed::latest_github_release(
+                    self.repository,
+                    zed::GithubReleaseOptions {
+                        require_assets: true,
+                        pre_release: false,
+                    },
+                ) {
+                    Ok(release) => release,
+                    // Offline or rate limited: keep using whatever was
+                    // downloaded before rather than failing to start.
+                    Err(error) => {
+                        return self.existing_install().ok_or_else(|| {
+                            format!("checking {} for a release: {error}", self.repository)
+                        });
+                    }
+                }
             }
         };
 
@@ -287,3 +322,22 @@ impl zed::Extension for CodacyExtension {
 }
 
 zed::register_extension!(CodacyExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_tag_follows_the_extension_version() {
+        // SERVER_TAG comes from Cargo.toml; extension.toml's version is the
+        // one users see. A mismatch would download a server built for
+        // another version of the extension.
+        let manifest = include_str!("../extension.toml");
+        let version = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("version = "))
+            .map(|value| value.trim().trim_matches('"'))
+            .expect("extension.toml has a version");
+        assert_eq!(SERVER_TAG, format!("v{version}"));
+    }
+}
