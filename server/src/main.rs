@@ -32,6 +32,9 @@ const SET_UP_ACTION: &str = "Set Up Codacy";
 const NOT_NOW_ACTION: &str = "Not Now";
 /// `workspace/executeCommand`: analyze every file git reports as changed.
 const ANALYZE_MODIFIED_COMMAND: &str = "codacy.analyzeModifiedFiles";
+/// `workspace/executeCommand`: set up Codacy in the workspace folder given
+/// as the one argument, as the "Set Up Codacy" prompt does.
+const SET_UP_COMMAND: &str = "codacy.setUpProject";
 /// Most files passed to one codacy-cli run.
 const BATCH_SIZE: usize = 50;
 /// The one configured tool that accepts only a single path per run.
@@ -82,7 +85,10 @@ fn main() -> Result<()> {
             },
         )),
         execute_command_provider: Some(ExecuteCommandOptions {
-            commands: vec![ANALYZE_MODIFIED_COMMAND.to_string()],
+            commands: vec![
+                ANALYZE_MODIFIED_COMMAND.to_string(),
+                SET_UP_COMMAND.to_string(),
+            ],
             ..ExecuteCommandOptions::default()
         }),
         ..ServerCapabilities::default()
@@ -164,6 +170,20 @@ fn main_loop(
                         // results arrive as diagnostics.
                         queue.push(Task::AnalyzeModified);
                         Response::new_ok(request.id, serde_json::Value::Null)
+                    } else if params.command == SET_UP_COMMAND {
+                        match set_up_request(&params.arguments, roots) {
+                            Ok(Some(root)) => {
+                                queue.push(Task::SetUp(root));
+                                Response::new_ok(request.id, serde_json::Value::Null)
+                            }
+                            // Another instance of the server has that folder.
+                            Ok(None) => Response::new_ok(request.id, serde_json::Value::Null),
+                            Err(error) => Response::new_err(
+                                request.id,
+                                lsp_server::ErrorCode::InvalidParams as i32,
+                                error,
+                            ),
+                        }
                     } else {
                         Response::new_err(
                             request.id,
@@ -431,6 +451,8 @@ impl Analyzer {
 
     /// Returns the files that were waiting for this root to be set up.
     fn set_up(&mut self, root: &Path) -> Result<Vec<Job>> {
+        // Set up now, so the prompt has nothing left to offer.
+        self.prompted_roots.insert(root.to_path_buf());
         let waiting = self.waiting_for_setup.remove(root).unwrap_or_default();
         let progress = self.begin_progress("Setting up Codacy", "Creating configuration");
 
@@ -883,11 +905,29 @@ fn modified_files(root: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .chain(untracked)
         .map(|path| root.join(path))
-        .filter(|path| path.is_file())
+        .filter(|path| path.is_file() && has_a_known_kind(path))
         .collect::<Vec<_>>();
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Whether codacy-cli can tell what kind of file `path` is. It runs every
+/// configured tool on files it can't place, so a file without an extension,
+/// like a version or channel name, came back with Pylint and Go linter
+/// errors about its one word. Files named for what they are still count.
+fn has_a_known_kind(path: &Path) -> bool {
+    const KNOWN_NAMES: [&str; 3] = ["Dockerfile", "Containerfile", "Jenkinsfile"];
+    if path.extension().is_some() {
+        return true;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            KNOWN_NAMES
+                .iter()
+                .any(|known| name == *known || name.starts_with(&format!("{known}.")))
+        })
 }
 
 /// Runs git in `directory` and splits its NUL-separated output into paths,
@@ -913,6 +953,25 @@ fn git_paths(directory: &Path, arguments: &[&str]) -> Result<Vec<PathBuf>> {
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
         .collect())
+}
+
+/// Reads a set-up request's folder. `Ok(None)` when the folder isn't one of
+/// this server's, so a different instance handles it.
+fn set_up_request(
+    arguments: &[serde_json::Value],
+    roots: &[PathBuf],
+) -> std::result::Result<Option<PathBuf>, String> {
+    let [serde_json::Value::String(folder)] = arguments else {
+        return Err(format!("{SET_UP_COMMAND} takes the folder to set up"));
+    };
+    let folder = PathBuf::from(folder);
+    if !roots.contains(&folder) {
+        return Ok(None);
+    }
+    if folder.join(CONFIG_DIRECTORY).join(CONFIG_FILE).is_file() {
+        return Err(format!("{} is already set up for Codacy", folder.display()));
+    }
+    Ok(Some(folder))
 }
 
 /// Splits jobs into codacy-cli runs: one config directory and one kind of
@@ -1237,6 +1296,9 @@ mod tests {
         fs::remove_file(repository.join("deleted.js")).expect("deleting file");
         write("src/new.py", "x = 1\n");
         write("ignored.js", "a\n");
+        // No extension: codacy-cli can't tell what it is, so it's skipped.
+        write("RELEASE_CHANNEL", "beta\n");
+        write("Dockerfile", "FROM scratch\n");
 
         let names = |root: &Path| {
             modified_files(root)
@@ -1252,7 +1314,7 @@ mod tests {
         };
         assert_eq!(
             names(repository),
-            vec!["edited.js", "src/new.py", "staged.js"]
+            vec!["Dockerfile", "edited.js", "src/new.py", "staged.js"]
         );
         // From a subfolder, only what's inside it.
         assert_eq!(names(&repository.join("src")), vec!["src/new.py"]);
@@ -1346,6 +1408,33 @@ mod tests {
             token.map(|value| value.to_string_lossy().into_owned()),
             Some("s3cret".to_string())
         );
+    }
+
+    #[test]
+    fn set_up_requests_name_one_of_this_servers_folders() {
+        let directory = tempfile::tempdir().expect("creating temp dir");
+        let mine = directory.path().join("mine");
+        let configured = directory.path().join("configured");
+        fs::create_dir_all(configured.join(CONFIG_DIRECTORY)).expect("creating config dir");
+        fs::write(configured.join(CONFIG_DIRECTORY).join(CONFIG_FILE), "").expect("writing");
+        let roots = [mine.clone(), configured.clone()];
+        let argument = |path: &Path| vec![serde_json::json!(path.to_string_lossy())];
+
+        assert_eq!(
+            set_up_request(&argument(&mine), &roots),
+            Ok(Some(mine.clone()))
+        );
+        assert_eq!(
+            set_up_request(&argument(&directory.path().join("other")), &roots),
+            Ok(None),
+            "another server's folder"
+        );
+        assert!(
+            set_up_request(&argument(&configured), &roots)
+                .unwrap_err()
+                .contains("already set up")
+        );
+        assert!(set_up_request(&[], &roots).is_err());
     }
 
     #[test]
