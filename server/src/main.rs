@@ -22,7 +22,6 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,9 +48,9 @@ struct Options {
     timeout_seconds: u64,
     /// Offer to run `codacy-cli init` in projects that have no config yet.
     offer_setup: bool,
-    /// Codacy account API token. Lets setup copy the repository's tool
-    /// settings from Codacy Cloud. `CODACY_ACCOUNT_TOKEN` is used when unset.
-    api_token: Option<String>,
+    /// Codacy repository API token. Lets setup copy the repository's tool
+    /// settings from Codacy Cloud. `CODACY_PROJECT_TOKEN` is used when unset.
+    project_token: Option<String>,
 }
 
 impl Default for Options {
@@ -61,7 +60,7 @@ impl Default for Options {
             analyze_on_open: true,
             timeout_seconds: 600,
             offer_setup: true,
-            api_token: None,
+            project_token: None,
         }
     }
 }
@@ -117,10 +116,10 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("codacy-cli")),
             timeout: Duration::from_secs(options.timeout_seconds),
             offer_setup: options.offer_setup,
-            api_token: options
-                .api_token
+            project_token: options
+                .project_token
                 .clone()
-                .or_else(|| std::env::var("CODACY_ACCOUNT_TOKEN").ok())
+                .or_else(|| std::env::var(PROJECT_TOKEN_VARIABLE).ok())
                 .filter(|token| !token.trim().is_empty()),
             supports_progress,
             sender: connection.sender.clone(),
@@ -338,7 +337,7 @@ struct Analyzer {
     cli: PathBuf,
     timeout: Duration,
     offer_setup: bool,
-    api_token: Option<String>,
+    project_token: Option<String>,
     supports_progress: bool,
     sender: crossbeam_channel::Sender<Message>,
     prompts: PendingPrompts,
@@ -397,7 +396,7 @@ impl Analyzer {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        let source = match (self.cloud_credentials(), git_repository(root)) {
+        let source = match (&self.project_token, git_repository(root)) {
             (Some(_), Some(repository)) => format!(
                 "with the tool settings {} uses on Codacy Cloud",
                 repository.display_name()
@@ -430,38 +429,16 @@ impl Analyzer {
         )));
     }
 
-    fn cloud_credentials(&self) -> Option<CloudCredentials> {
-        if let Some(token) = &self.api_token {
-            return Some(CloudCredentials::Account(token.clone()));
-        }
-        // codacy-cli reads this one itself once it is given the repository.
-        std::env::var("CODACY_PROJECT_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty())
-            .map(|_| CloudCredentials::ProjectFromEnvironment)
-    }
-
     /// Returns the files that were waiting for this root to be set up.
     fn set_up(&mut self, root: &Path) -> Result<Vec<Job>> {
         let waiting = self.waiting_for_setup.remove(root).unwrap_or_default();
         let progress = self.begin_progress("Setting up Codacy", "Creating configuration");
 
         let mut warning = None;
-        let cloud = self.cloud_credentials().zip(git_repository(root));
+        let cloud = self.project_token.clone().zip(git_repository(root));
         let initialized_from_cloud = match cloud {
-            Some((credentials, repository)) => {
-                let mut command = Command::new(&self.cli);
-                command
-                    .arg("init")
-                    .arg("--provider")
-                    .arg(repository.provider)
-                    .arg("--organization")
-                    .arg(&repository.organization)
-                    .arg("--repository")
-                    .arg(&repository.name);
-                if let CloudCredentials::Account(token) = &credentials {
-                    command.arg("--api-token").arg(token);
-                }
+            Some((token, repository)) => {
+                let mut command = cloud_init_command(&self.cli, &repository, &token);
                 let outcome = self.run_cli(command.current_dir(root))?;
                 if !outcome.success {
                     warning = Some(format!(
@@ -697,7 +674,13 @@ impl Analyzer {
             description = format!("{description} ({tool})");
         }
 
-        let output_path = temp_output_path();
+        // A fresh directory only this user can open, so another local user
+        // can't plant or redirect the report on a shared /tmp.
+        let output_directory = tempfile::Builder::new()
+            .prefix("codacy-lsp-")
+            .tempdir()
+            .context("creating a directory for the analysis report")?;
+        let output_path = output_directory.path().join("report.sarif");
         let mut command = Command::new(&self.cli);
         command
             .arg("analyze")
@@ -711,12 +694,10 @@ impl Analyzer {
         command.args(relative_paths).current_dir(config_directory);
         let outcome = run_with_timeout(&mut command, self.timeout);
         let report = std::fs::read(&output_path);
-        if report.is_ok()
-            && let Err(error) = std::fs::remove_file(&output_path)
-        {
+        if let Err(error) = output_directory.close() {
             self.log(
                 MessageType::WARNING,
-                format!("removing {}: {error}", output_path.display()),
+                format!("removing the analysis report directory: {error}"),
             );
         }
 
@@ -988,9 +969,26 @@ impl CliOutcome {
     }
 }
 
-enum CloudCredentials {
-    Account(String),
-    ProjectFromEnvironment,
+/// The variable codacy-cli reads a repository API token from.
+const PROJECT_TOKEN_VARIABLE: &str = "CODACY_PROJECT_TOKEN";
+
+/// `codacy-cli init` for a repository on Codacy Cloud. The token goes in the
+/// environment rather than on the command line, where any process on the
+/// machine could read it. codacy-cli only takes a repository token that way,
+/// not an account token, which is also why the extension asks for the
+/// narrower repository token.
+fn cloud_init_command(cli: &Path, repository: &GitRepository, token: &str) -> Command {
+    let mut command = Command::new(cli);
+    command
+        .arg("init")
+        .arg("--provider")
+        .arg(repository.provider)
+        .arg("--organization")
+        .arg(&repository.organization)
+        .arg("--repository")
+        .arg(&repository.name)
+        .env(PROJECT_TOKEN_VARIABLE, token);
+    command
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1131,12 +1129,6 @@ fn last_line(text: &str) -> Option<&str> {
                 _ => byte.is_ascii_digit(),
             });
     Some(if is_timestamp { &line[20..] } else { line })
-}
-
-fn temp_output_path() -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("codacy-lsp-{}-{count}.sarif", std::process::id()))
 }
 
 #[cfg(test)]
@@ -1327,6 +1319,33 @@ mod tests {
         assert!(!config_lists_tool(config, "node"));
         assert!(!config_lists_tool(config, "trivy-fake"));
         assert!(!config_lists_tool("tools:\n    - eslint@8.57.0\n", "trivy"));
+    }
+
+    #[test]
+    fn cloud_init_passes_the_token_only_in_the_environment() {
+        let repository = GitRepository {
+            provider: "gh",
+            organization: "team".to_string(),
+            name: "service".to_string(),
+        };
+        let command = cloud_init_command(Path::new("codacy-cli"), &repository, "s3cret");
+        let arguments = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !arguments.iter().any(|argument| argument.contains("s3cret")),
+            "{arguments:?}"
+        );
+        assert!(!arguments.iter().any(|argument| argument.contains("token")));
+        let token = command
+            .get_envs()
+            .find(|(name, _)| *name == PROJECT_TOKEN_VARIABLE)
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            token.map(|value| value.to_string_lossy().into_owned()),
+            Some("s3cret".to_string())
+        );
     }
 
     #[test]
