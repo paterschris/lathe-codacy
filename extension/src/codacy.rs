@@ -1,6 +1,7 @@
 mod panel;
 
 use std::fs;
+use std::io::Read as _;
 use zed_extension_api::{self as zed, LanguageServerId, Result, settings::LspSettings};
 
 const SERVER_NAME: &str = "codacy";
@@ -21,10 +22,43 @@ struct CodacyExtension {
 /// version of it.
 const SERVER_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
+/// SHA-256 of each `codacy-lsp` archive in the [`SERVER_TAG`] release, as
+/// GitHub recorded them when the release was built. Checked against every
+/// download, so a replaced release asset is refused instead of run. Update
+/// these whenever the extension's version changes; see "Releasing" in the
+/// README.
+const SERVER_ARCHIVE_SHA256: &[(&str, &str)] = &[
+    (
+        "codacy-lsp-aarch64-apple-darwin.tar.gz",
+        "41645570811f8387ec158bcd1555d4fb14927f69320049d5d129afaf55206ab6",
+    ),
+    (
+        "codacy-lsp-x86_64-apple-darwin.tar.gz",
+        "af31c8345e150230f8ea81cbac01f0a379ae9e6d46430d5d1fe7e4c2152f748d",
+    ),
+    (
+        "codacy-lsp-aarch64-unknown-linux-gnu.tar.gz",
+        "5a4851f982274ff228795d6755ede43506220f68669b71455a4466a84dfec8e5",
+    ),
+    (
+        "codacy-lsp-x86_64-unknown-linux-gnu.tar.gz",
+        "e7d33940842f8c4ce8d5497fe30fbb3d35ef62938b0703153cce126b07b5bcdb",
+    ),
+];
+
 /// Which release of a repository to download from.
 enum Release {
     Latest,
     Tag(&'static str),
+}
+
+/// Where the expected SHA-256 of a downloaded archive comes from.
+enum Checksums {
+    /// Built into the extension: `(asset name, sha256)`.
+    Pinned(&'static [(&'static str, &'static str)]),
+    /// A `sha256  name` list published in the same release, named from the
+    /// release version.
+    ReleaseAsset(fn(version: &str) -> String),
 }
 
 /// A binary published as a `.tar.gz` asset on GitHub releases, unpacked into
@@ -32,6 +66,7 @@ enum Release {
 struct ReleaseBinary {
     repository: &'static str,
     release: Release,
+    checksums: Checksums,
     binary: &'static str,
     prefix: &'static str,
     asset_name: fn(version: &str, os: zed::Os, architecture: zed::Architecture) -> Result<String>,
@@ -40,6 +75,7 @@ struct ReleaseBinary {
 const SERVER_RELEASE: ReleaseBinary = ReleaseBinary {
     repository: SERVER_REPOSITORY,
     release: Release::Tag(SERVER_TAG),
+    checksums: Checksums::Pinned(SERVER_ARCHIVE_SHA256),
     binary: SERVER_BINARY,
     prefix: SERVER_BINARY,
     asset_name: |_, os, architecture| {
@@ -61,6 +97,8 @@ const CLI_RELEASE: ReleaseBinary = ReleaseBinary {
     repository: CLI_REPOSITORY,
     // Codacy's own codacy-cli wrapper always runs the latest release too.
     release: Release::Latest,
+    // What Codacy's releases publish alongside the archives.
+    checksums: Checksums::ReleaseAsset(|version| format!("{CLI_BINARY}_{version}_checksums.txt")),
     binary: CLI_BINARY,
     prefix: CLI_BINARY,
     // Matches the names codacy-cli's own install script downloads.
@@ -148,13 +186,13 @@ impl ReleaseBinary {
                 language_server_id,
                 &zed::LanguageServerInstallationStatus::Downloading,
             );
-            zed::download_file(
-                &asset.download_url,
-                &version_directory,
-                zed::DownloadedFileType::GzipTar,
-            )
-            .map_err(|error| format!("downloading {asset_name}: {error}"))?;
-            zed::make_file_executable(&binary_path)?;
+            if let Err(error) =
+                self.download_verified(&release, asset, &version_directory, &binary_path)
+            {
+                // Leave nothing half-installed for the next start to trust.
+                fs::remove_dir_all(&version_directory).ok();
+                return Err(error);
+            }
             self.remove_other_versions(&version_directory);
         }
 
@@ -163,6 +201,90 @@ impl ReleaseBinary {
             &zed::LanguageServerInstallationStatus::None,
         );
         Ok(binary_path)
+    }
+
+    /// Downloads `asset`, checks its SHA-256, and only then unpacks the
+    /// binary to `binary_path`.
+    fn download_verified(
+        &self,
+        release: &zed::GithubRelease,
+        asset: &zed::GithubReleaseAsset,
+        version_directory: &str,
+        binary_path: &str,
+    ) -> Result<()> {
+        fs::create_dir_all(version_directory)
+            .map_err(|error| format!("creating {version_directory}: {error}"))?;
+        let archive_path = format!("{version_directory}/{}", asset.name);
+        zed::download_file(
+            &asset.download_url,
+            &archive_path,
+            zed::DownloadedFileType::Uncompressed,
+        )
+        .map_err(|error| format!("downloading {}: {error}", asset.name))?;
+        let archive =
+            fs::read(&archive_path).map_err(|error| format!("reading {}: {error}", asset.name))?;
+        fs::remove_file(&archive_path).ok();
+
+        let expected = self.expected_sha256(release, &asset.name, version_directory)?;
+        let actual = sha256_hex(&archive);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "{} from {} doesn't match its checksum (expected {expected}, got {actual}), so it wasn't installed",
+                asset.name, self.repository
+            ));
+        }
+
+        let binary = extract_file(&archive, self.binary)?;
+        // Written under another name first, so an interrupted install never
+        // leaves a partial binary where the next start would use it.
+        let partial_path = format!("{binary_path}.partial");
+        fs::write(&partial_path, binary)
+            .map_err(|error| format!("writing {partial_path}: {error}"))?;
+        fs::rename(&partial_path, binary_path)
+            .map_err(|error| format!("installing {binary_path}: {error}"))?;
+        zed::make_file_executable(binary_path)
+    }
+
+    fn expected_sha256(
+        &self,
+        release: &zed::GithubRelease,
+        asset_name: &str,
+        version_directory: &str,
+    ) -> Result<String> {
+        match self.checksums {
+            Checksums::Pinned(table) => table
+                .iter()
+                .find(|(name, _)| *name == asset_name)
+                .map(|(_, sha256)| sha256.to_string())
+                .ok_or_else(|| {
+                    format!("this version of the extension has no checksum for {asset_name}")
+                }),
+            Checksums::ReleaseAsset(checksums_name) => {
+                let checksums_name = checksums_name(&release.version);
+                let checksums_asset = release
+                    .assets
+                    .iter()
+                    .find(|asset| asset.name == checksums_name)
+                    .ok_or_else(|| {
+                        format!(
+                            "{} release {} has no {checksums_name}, so its download can't be checked",
+                            self.repository, release.version
+                        )
+                    })?;
+                let checksums_path = format!("{version_directory}/{checksums_name}");
+                zed::download_file(
+                    &checksums_asset.download_url,
+                    &checksums_path,
+                    zed::DownloadedFileType::Uncompressed,
+                )
+                .map_err(|error| format!("downloading {checksums_name}: {error}"))?;
+                let checksums = fs::read_to_string(&checksums_path)
+                    .map_err(|error| format!("reading {checksums_name}: {error}"))?;
+                fs::remove_file(&checksums_path).ok();
+                checksum_for(&checksums, asset_name)
+                    .ok_or_else(|| format!("{checksums_name} doesn't list {asset_name}"))
+            }
+        }
     }
 
     fn existing_install(&self) -> Option<String> {
@@ -192,6 +314,54 @@ impl ReleaseBinary {
             }
         }
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The hash for `asset_name` in a `sha256  name` list.
+fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
+    checksums.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let sha256 = fields.next()?;
+        let name = fields.next()?.trim_start_matches('*');
+        (name == asset_name && fields.next().is_none()).then(|| sha256.to_string())
+    })
+}
+
+/// Reads the regular file named `name` at the top of a `.tar.gz`. Nothing
+/// else in the archive is written anywhere, so its paths can't reach outside
+/// the extension's directory.
+fn extract_file(archive: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("reading the archive: {error}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| format!("reading the archive: {error}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|error| format!("reading the archive: {error}"))?
+            .into_owned();
+        let path = path.strip_prefix(".").unwrap_or(&path);
+        if path != std::path::Path::new(name) {
+            continue;
+        }
+        let mut contents = Vec::new();
+        entry
+            .read_to_end(&mut contents)
+            .map_err(|error| format!("unpacking {name}: {error}"))?;
+        return Ok(contents);
+    }
+    Err(format!("the archive has no {name}"))
 }
 
 fn is_file(path: &str) -> bool {
@@ -326,6 +496,91 @@ zed::register_extension!(CodacyExtension);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, contents) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, *contents)
+                .expect("adding a file");
+        }
+        builder
+            .into_inner()
+            .expect("finishing the archive")
+            .finish()
+            .expect("compressing")
+    }
+
+    #[test]
+    fn extracts_only_the_named_top_level_file() {
+        let archive = tar_gz(&[
+            ("LICENSE", b"license"),
+            ("nested/codacy-lsp", b"wrong one"),
+            ("./codacy-lsp", b"server"),
+        ]);
+        assert_eq!(extract_file(&archive, "codacy-lsp").unwrap(), b"server");
+        assert!(extract_file(&archive, "missing").is_err());
+        assert!(extract_file(b"not an archive", "codacy-lsp").is_err());
+    }
+
+    #[test]
+    fn finds_checksums_in_a_release_list() {
+        let checksums = "\
+150d6f68f7aa4112fa528819ad8fc7ff3e065961f9cab82e0f518949106fba93  codacy-cli-v2_1.0.0_darwin_arm64.tar.gz
+aa9a495f3163241199bc5d4ef59d2c5ce1da15bf2c1f2a7b14e07a8ffe08fc17 *codacy-cli-v2_1.0.0_linux_arm64.tar.gz
+";
+        assert_eq!(
+            checksum_for(checksums, "codacy-cli-v2_1.0.0_darwin_arm64.tar.gz").as_deref(),
+            Some("150d6f68f7aa4112fa528819ad8fc7ff3e065961f9cab82e0f518949106fba93")
+        );
+        assert_eq!(
+            checksum_for(checksums, "codacy-cli-v2_1.0.0_linux_arm64.tar.gz").as_deref(),
+            Some("aa9a495f3163241199bc5d4ef59d2c5ce1da15bf2c1f2a7b14e07a8ffe08fc17")
+        );
+        assert_eq!(
+            checksum_for(checksums, "codacy-cli-v2_1.0.0_linux_amd64.tar.gz"),
+            None
+        );
+        // A name that only starts the same way doesn't count.
+        assert_eq!(checksum_for(checksums, "codacy-cli-v2_1.0.0_darwin"), None);
+    }
+
+    #[test]
+    fn hashes_like_sha256sum() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn every_server_archive_has_a_pinned_checksum() {
+        let platforms = [zed::Os::Mac, zed::Os::Linux];
+        let architectures = [zed::Architecture::Aarch64, zed::Architecture::X8664];
+        for os in platforms {
+            for architecture in architectures {
+                let name = (SERVER_RELEASE.asset_name)(SERVER_TAG, os, architecture)
+                    .expect("supported platform");
+                let sha256 = SERVER_ARCHIVE_SHA256
+                    .iter()
+                    .find(|(asset, _)| *asset == name)
+                    .map(|(_, sha256)| *sha256)
+                    .unwrap_or_else(|| panic!("no checksum for {name}"));
+                assert_eq!(sha256.len(), 64, "{name}");
+                assert!(
+                    sha256
+                        .chars()
+                        .all(|character| character.is_ascii_hexdigit()),
+                    "{name}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn server_tag_follows_the_extension_version() {

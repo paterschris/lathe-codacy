@@ -20,14 +20,18 @@ you open or save it.
 - **Codacy CLI.** A `codacy-cli` on your `PATH` (for example from
   `brew install codacy/codacy-cli-v2/codacy-cli-v2`) is used if there is one.
   Otherwise the extension downloads Codacy's CLI from
-  [its releases](https://github.com/codacy/codacy-cli-v2/releases).
-- **Codacy Cloud settings.** If `CODACY_ACCOUNT_TOKEN` (or
-  `CODACY_PROJECT_TOKEN`) is set in your shell, or `apiToken` is set below,
-  and the project's `origin` remote is on GitHub, GitLab or Bitbucket, setup
-  copies the tools and rules the repository uses on Codacy Cloud. Otherwise,
-  or if that fails, it uses Codacy's defaults. Get an account token from
-  Codacy under *My Account > Access management*. Exporting it from your shell
-  profile keeps it out of your settings file.
+  [its releases](https://github.com/codacy/codacy-cli-v2/releases) and
+  checks it against the `checksums.txt` published with it.
+- **Codacy Cloud settings.** If `CODACY_PROJECT_TOKEN` is set in your shell,
+  or `projectToken` is set below, and the project's `origin` remote is on
+  GitHub, GitLab or Bitbucket, setup copies the tools and rules the
+  repository uses on Codacy Cloud. Otherwise, or if that fails, it uses
+  Codacy's defaults. This is a [repository API
+  token](https://docs.codacy.com/codacy-api/api-tokens/#repository-api-tokens),
+  from the repository's settings on Codacy, not an account token: it only
+  reaches that one repository, and it's handed to Codacy CLI through its
+  environment, where other processes can't see it. Exporting it from your
+  shell profile keeps it out of your settings file.
 - **Monorepos.** The nearest `.codacy/` above a file wins, so you can run
   `codacy-cli init` in individual packages yourself.
 - `.codacy/` has its own `.gitignore`; commit `.codacy/codacy.yaml` if you
@@ -58,7 +62,7 @@ All optional:
         "analyzeOnOpen": true,
         "timeoutSeconds": 600,
         "cliPath": "/path/to/codacy-cli",
-        "apiToken": "<Codacy account token>"
+        "projectToken": "<Codacy repository API token>"
       },
       "binary": { "path": "/path/to/codacy-lsp" }
     }
@@ -85,5 +89,18 @@ cargo install --path server        # puts codacy-lsp on PATH
 
 Then run "install dev extension" from the command palette and pick `extension/`.
 
-Releases: push a `v*` tag; `.github/workflows/release.yml` builds `codacy-lsp`
-for macOS and Linux (arm64 and x86_64) and attaches it to a GitHub release.
+## Releasing
+
+The extension downloads the `codacy-lsp` release tagged `v<its own version>`
+and refuses any archive whose SHA-256 isn't the one built into it. So a new
+version goes out in this order:
+
+1. Bump `version` in `server/Cargo.toml`, `extension/Cargo.toml` and
+   `extension/extension.toml` (a test checks the last two match).
+2. Push a `v<version>` tag. `.github/workflows/release.yml` builds
+   `codacy-lsp` for macOS and Linux (arm64 and x86_64) and attaches the
+   archives to a GitHub release.
+3. Copy each archive's digest into `SERVER_ARCHIVE_SHA256` in
+   `extension/src/codacy.rs`:
+   `gh api repos/paterschris/lathe-codacy/releases/tags/v<version> --jq '.assets[] | .name + " " + .digest'`
+4. Then point the registry at that commit.
