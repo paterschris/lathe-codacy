@@ -1,4 +1,7 @@
+mod agent;
+mod cloud;
 mod panel;
+mod setup;
 
 use std::fs;
 use std::io::Read as _;
@@ -18,9 +21,10 @@ struct CodacyExtension {
 
 /// The `codacy-lsp` release this build of the extension is made for. A newer
 /// server can change what the extension relies on, such as its commands or
-/// settings, so the extension never picks up a server built for another
-/// version of it.
-const SERVER_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// settings, so the extension never picks up a server it wasn't built and
+/// tested with. Moves only when the server changes; [`SERVER_ARCHIVE_SHA256`]
+/// moves with it.
+const SERVER_TAG: &str = "v0.1.1";
 
 /// SHA-256 of each `codacy-lsp` archive in the [`SERVER_TAG`] release, as
 /// GitHub recorded them when the release was built. Checked against every
@@ -445,6 +449,7 @@ impl zed::Extension for CodacyExtension {
         language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
+        cloud::remember_worktree(worktree);
         let binary_settings = LspSettings::for_worktree(SERVER_NAME, worktree)
             .ok()
             .and_then(|settings| settings.binary);
@@ -457,14 +462,16 @@ impl zed::Extension for CodacyExtension {
             .unwrap_or_default();
 
         let command = match configured_path {
-            Some(path) => path,
-            None => self.server_binary(language_server_id, worktree)?,
+            Some(path) => Ok(path),
+            None => self.server_binary(language_server_id, worktree),
         };
+        setup::note_server(worktree, &command);
+        let command = command?;
 
         Ok(zed::Command {
             command,
             args: arguments,
-            // The server finds codacy-cli, git and CODACY_ACCOUNT_TOKEN in the
+            // The server finds codacy-cli, git and CODACY_PROJECT_TOKEN in the
             // user's shell environment, which apps launched from the Dock or
             // Spotlight don't inherit.
             env: worktree.shell_env(),
@@ -483,9 +490,14 @@ impl zed::Extension for CodacyExtension {
         let Some(fields) = options.as_object_mut() else {
             return Err("lsp.codacy.initialization_options must be an object".into());
         };
-        if !fields.contains_key("cliPath") {
-            let cli = self.cli_binary(language_server_id, worktree)?;
-            fields.insert("cliPath".into(), zed::serde_json::Value::String(cli));
+        let root = worktree.root_path();
+        match fields.get("cliPath").and_then(|path| path.as_str()) {
+            Some(path) => setup::note_cli(&root, &Ok(path.to_string())),
+            None => {
+                let cli = self.cli_binary(language_server_id, worktree);
+                setup::note_cli(&root, &cli);
+                fields.insert("cliPath".into(), zed::serde_json::Value::String(cli?));
+            }
         }
         Ok(Some(options))
     }
@@ -580,19 +592,5 @@ aa9a495f3163241199bc5d4ef59d2c5ce1da15bf2c1f2a7b14e07a8ffe08fc17 *codacy-cli-v2_
                 );
             }
         }
-    }
-
-    #[test]
-    fn server_tag_follows_the_extension_version() {
-        // SERVER_TAG comes from Cargo.toml; extension.toml's version is the
-        // one users see. A mismatch would download a server built for
-        // another version of the extension.
-        let manifest = include_str!("../extension.toml");
-        let version = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("version = "))
-            .map(|value| value.trim().trim_matches('"'))
-            .expect("extension.toml has a version");
-        assert_eq!(SERVER_TAG, format!("v{version}"));
     }
 }

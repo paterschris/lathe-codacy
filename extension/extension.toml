@@ -1,12 +1,12 @@
 id = "codacy-lathe"
 name = "Codacy for Lathe"
-version = "0.1.1"
+version = "0.2.0"
 schema_version = 1
 authors = ["Chris Paterson"]
 description = "Runs Codacy CLI analysis on files as you open and save them, and shows the results as diagnostics. Not affiliated with Codacy."
 repository = "https://github.com/paterschris/lathe-codacy"
 requires = ["lathe"]
-lathe_capabilities = ["diagnostics:read", "ui:views"]
+lathe_capabilities = ["diagnostics:read", "ui:views", "agent:threads", "ui:prompt"]
 
 # codacy-cli picks the tools for each file itself, so the server is attached to
 # every language its tools cover; files it has no tool for are skipped quickly.
@@ -44,3 +44,17 @@ languages = [
     "Vue.js",
     "YAML",
 ]
+
+# Finds which repository a project is from its origin remote, for the Cloud
+# view. Lathe checks every run against this exactly.
+[[capabilities]]
+kind = "process:exec"
+command = "git"
+args = ["-C", "*", "remote", "get-url", "origin"]
+
+# Checks whether a project has a Codacy configuration, for the Setup
+# checklist in the panel.
+[[capabilities]]
+kind = "process:exec"
+command = "test"
+args = ["-f", "*"]

@@ -2,7 +2,10 @@
 
 Runs [Codacy CLI](https://github.com/codacy/codacy-cli-v2) on files when you
 open and save them, and shows what it finds as diagnostics: inline, in the
-gutter, and in the project diagnostics panel. Lathe only: the Codacy panel and the Analyze Modified command use Lathe's extension API.
+gutter, and in the project diagnostics panel. Its Codacy panel lists them,
+and can also list the repository's open issues on Codacy Cloud as a backlog.
+Lathe only: the panel and the Analyze Modified command use Lathe's extension
+API.
 
 Not affiliated with Codacy.
 
@@ -10,6 +13,13 @@ Not affiliated with Codacy.
 
 Install the extension and open a project. That's it on macOS and Linux (on
 Windows, open the project through WSL).
+
+The Codacy panel opens with a **Setup** checklist that shows where each
+project folder stands: the language server, Codacy CLI, whether the folder
+is set up (with a **Set Up Codacy** button when it isn't), and, for Codacy
+Cloud, the repository, your token and whether Codacy answers for it. Each
+step that needs you says how. Once everything local works, it folds into one
+line.
 
 The first time you open a file in a project with no `.codacy/` folder, it
 asks whether to set Codacy up there. Saying yes runs `codacy-cli init` and
@@ -48,6 +58,53 @@ with progress in the status bar. Deleted files are skipped.
 
 The first analysis of each language can take a while because Codacy installs
 the tools and runtimes it needs. Files are analyzed one at a time.
+
+## Codacy Cloud issues
+
+Switch the panel to **Codacy Cloud** to see the open issues Codacy Cloud has
+recorded for the repository: a backlog to work through, including files you
+haven't touched.
+
+- It needs an account API token, from Codacy under *My Account > Access
+  management*, in `CODACY_ACCOUNT_TOKEN` in your shell profile. Lathe reads
+  your shell environment when it opens a project, so quit and reopen it after
+  setting the token. The token only goes to Codacy's API, in a request header.
+- The project shows up once Codacy's language server has started for it,
+  which happens when you open a file Codacy analyzes. Its `origin` remote
+  tells the extension which repository it is.
+- The level and category filters show Codacy's counts and ask Codacy for just
+  those issues. The text filter narrows what's loaded. Up to 5,000 issues
+  load at once; past that, the panel says how many there are and the filters
+  narrow them down.
+- The issues describe the last commit Codacy analyzed, shown at the top, so
+  in files you've changed since, lines may have moved. Click an issue to open
+  its file at that line, or **Open in Codacy** to go to the repository there.
+- It loads when you switch to Codacy Cloud and when you click Refresh, never
+  in the background.
+
+## Resolving issues with an agent
+
+Right-click an issue in the Codacy panel and choose **Resolve with Agent…**.
+Lathe asks which agent to use, its own or one of your external agents, then
+opens a new thread with it.
+
+The Cloud view groups the backlog by **rule** by default (or by category or
+file), biggest first and collapsed, so thousands of issues read as a few dozen
+lines. Right-click a rule and choose **Resolve All with Agent…** to hand every
+issue of that rule to one thread: the rule is described once and its
+locations listed compactly, and the agent is asked to settle on one fix and
+apply it consistently. A group too big for one thread goes out in batches of
+whole files; the group then offers **Resolve the Remaining … with Agent…** for
+the next batch, and marks what was sent. **Forget Which Were Sent** clears
+that if you dismissed the agent picker. Filters apply: filter the text to
+`crates/git` and a rule's batch only covers those files.
+
+Every thread starts with what the agent needs: file and line, message,
+severity, tool and rule, and for Cloud issues the code on that line and the
+commit Codacy analyzed, so it can find code that has moved since. It asks the
+agent to fix the cause rather than suppress the issue, to leave false
+positives alone and say why, to build and test what it changes, to stop at a
+file boundary if the batch is too much, and not to commit or push.
 
 ## Settings
 
@@ -91,16 +148,21 @@ Then run "install dev extension" from the command palette and pick `extension/`.
 
 ## Releasing
 
-The extension downloads the `codacy-lsp` release tagged `v<its own version>`
-and refuses any archive whose SHA-256 isn't the one built into it. So a new
-version goes out in this order:
+The extension downloads one `codacy-lsp` release, `SERVER_TAG` in
+`extension/src/codacy.rs`, and refuses any archive whose SHA-256 isn't the one
+built into it (`SERVER_ARCHIVE_SHA256`). Extension and server versions move
+separately.
 
-1. Bump `version` in `server/Cargo.toml`, `extension/Cargo.toml` and
-   `extension/extension.toml` (a test checks the last two match).
-2. Push a `v<version>` tag. `.github/workflows/release.yml` builds
+When only the extension changes, bump `version` in `extension/Cargo.toml` and
+`extension/extension.toml`, then point the registry at the new commit.
+
+When the server changes, release it first:
+
+1. Bump `version` in `server/Cargo.toml`.
+2. Push a `v<server version>` tag. `.github/workflows/release.yml` builds
    `codacy-lsp` for macOS and Linux (arm64 and x86_64) and attaches the
    archives to a GitHub release.
-3. Copy each archive's digest into `SERVER_ARCHIVE_SHA256` in
-   `extension/src/codacy.rs`:
+3. Set `SERVER_TAG` to that tag and copy each archive's digest into
+   `SERVER_ARCHIVE_SHA256`:
    `gh api repos/paterschris/lathe-codacy/releases/tags/v<version> --jq '.assets[] | .name + " " + .digest'`
-4. Then point the registry at that commit.
+4. Bump the extension's version too, then point the registry at that commit.
