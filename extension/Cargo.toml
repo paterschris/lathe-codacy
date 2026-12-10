@@ -10,7 +10,6 @@ path = "src/codacy.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Until lathe_extension_api 0.2.0-alpha.2 is on crates.io, this builds only
-# next to a Lathe checkout at ../../lathe.
-lathe_extension_api = { path = "../../lathe/crates/lathe_extension_api" }
+# 0.2 is an alpha that can change between releases, so pin it exactly.
+lathe_extension_api = "=0.2.0-alpha.2"
 zed_extension_api = "0.7.0"

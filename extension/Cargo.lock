@@ -338,6 +338,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "lathe_extension_api"
 version = "0.2.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c78752507e38a3f3cabfcbe4c82404f2666ab2bba8fb851e9ffba32b1e3bf3b0"
 dependencies = [
  "wit-bindgen",
 ]
