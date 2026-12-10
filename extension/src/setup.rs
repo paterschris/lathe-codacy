@@ -63,6 +63,55 @@ impl Folder {
 
 thread_local! {
     static FOLDERS: RefCell<BTreeMap<String, Folder>> = const { RefCell::new(BTreeMap::new()) };
+    /// The folders open in the Lathe window the user is working in. The
+    /// panel is shared by every window, so it shows only these.
+    static WINDOW: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Records the folders open in the active Lathe window. Empty means Lathe
+/// didn't say, such as for a remote project, and then every folder shows.
+pub fn set_window_folders(folders: Vec<String>) {
+    WINDOW.with(|window| {
+        *window.borrow_mut() = folders
+            .into_iter()
+            .map(|folder| folder.trim_end_matches('/').to_string())
+            .collect();
+    });
+}
+
+/// Whether `path` is in, or is, one of the active window's folders.
+pub fn in_window(path: &str) -> bool {
+    WINDOW.with(|window| {
+        let window = window.borrow();
+        window.is_empty()
+            || window.iter().any(|folder| {
+                path.strip_prefix(folder.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    })
+}
+
+/// The active window's folders, in its order, including ones Codacy's
+/// language server hasn't started in yet. Every recorded folder when the
+/// window's aren't known.
+pub fn window_folders() -> Vec<Folder> {
+    let window = WINDOW.with(|window| window.borrow().clone());
+    if window.is_empty() {
+        return folders();
+    }
+    FOLDERS.with(|folders| {
+        let folders = folders.borrow();
+        window
+            .iter()
+            .map(|root| {
+                folders
+                    .values()
+                    .find(|folder| folder.root.trim_end_matches('/') == root)
+                    .cloned()
+                    .unwrap_or_else(|| Folder::new(root))
+            })
+            .collect()
+    })
 }
 
 fn update(root: &str, change: impl FnOnce(&mut Folder)) {
@@ -145,11 +194,14 @@ pub fn note_cloud_access(root: &str, access: Result<(), String>) {
 /// request, and `.codacy` is usually git-ignored, which keeps it out of the
 /// files Lathe shows extensions anyway.
 pub fn check_configured(root: &str) {
+    // A folder the language server hasn't started in has no PATH recorded
+    // yet; any folder's will find `test`.
     let path = FOLDERS.with(|folders| {
+        let folders = folders.borrow();
         folders
-            .borrow()
             .get(root)
             .and_then(|folder| folder.path.clone())
+            .or_else(|| folders.values().find_map(|folder| folder.path.clone()))
     });
     let config = config_path(root);
     let mut command = zed::process::Command::new("test").args(test_arguments(&config));

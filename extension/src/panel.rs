@@ -330,13 +330,17 @@ pub struct Panel {
     /// Local issues sent to an agent this session, by [`local_issue_key`].
     local_sent: HashSet<String>,
     cloud: CloudState,
+    /// Cloud issues loaded for other windows' projects, by folder, so
+    /// switching windows shows them without asking Codacy again.
+    cloud_stash: BTreeMap<String, CloudState>,
     /// Whether the Setup checklist is open, once the user has toggled it;
     /// until then it's open while local analysis isn't ready.
     setup_expanded: Option<bool>,
 }
 
 impl Panel {
-    pub fn set_files(&mut self, files: Vec<FileDiagnostics>) {
+    pub fn set_files(&mut self, mut files: Vec<FileDiagnostics>) {
+        files.retain(|file| setup::in_window(&file.abs_path));
         self.files = files;
         self.load_error = None;
         let present = self
@@ -493,7 +497,7 @@ impl Panel {
     /// The Setup checklist: what Codacy needs in each folder, and a way to
     /// do or explain each step.
     fn setup_view(&self, view: &mut ViewBuilder) {
-        let folders = setup::folders();
+        let folders = setup::window_folders();
         let expanded = self.setup_expanded(&folders);
         let waiting = folders
             .iter()
@@ -821,6 +825,53 @@ impl Panel {
         }
     }
 
+    /// Puts the Cloud issues loaded for `root` in view, keeping the ones in
+    /// view now for when their window is active again. Returns whether
+    /// `root`'s issues were loaded before.
+    fn switch_cloud_project(&mut self, root: &str) -> bool {
+        if self
+            .cloud
+            .loaded
+            .as_ref()
+            .is_some_and(|(loaded, _)| loaded == root)
+        {
+            return true;
+        }
+        let chosen = self.cloud.root.clone();
+        let group_by = self.cloud.group_by;
+        let show_ignored = self.cloud.show_ignored;
+        let previous = std::mem::take(&mut self.cloud);
+        if let Some((loaded, _)) = &previous.loaded {
+            self.cloud_stash.insert(loaded.clone(), previous);
+        }
+        let restored = match self.cloud_stash.remove(root) {
+            Some(state) => {
+                self.cloud = state;
+                true
+            }
+            None => {
+                self.cloud.group_by = group_by;
+                self.cloud.show_ignored = show_ignored;
+                false
+            }
+        };
+        self.cloud.root = chosen;
+        if restored {
+            self.rebuild_cloud_rows();
+        }
+        restored
+    }
+
+    /// Shows the Cloud issues of the active window's project, if they were
+    /// loaded before. Loading new ones is left to the user, since a window
+    /// switch handler must finish quickly.
+    fn follow_window(&mut self) {
+        let projects = cloud::projects();
+        if let Some(project) = self.cloud_project(&projects) {
+            self.switch_cloud_project(&project.root);
+        }
+    }
+
     /// The project the Cloud view shows: the chosen one, or the first.
     fn cloud_project(&self, projects: &[cloud::Project]) -> Option<cloud::Project> {
         projects
@@ -930,6 +981,19 @@ impl Panel {
                 repository.display_name(),
                 cloud::TOKEN_VARIABLE
             ));
+            return;
+        }
+        let loaded_here = self
+            .cloud
+            .loaded
+            .as_ref()
+            .is_some_and(|(root, _)| *root == project.root);
+        if progress.is_none() && !loaded_here && self.cloud.error.is_none() {
+            view.text(
+                &format!("{}'s issues haven't loaded yet.", repository.display_name()),
+                TextStyle::Muted,
+            );
+            view.button("cloud-load", "Load Issues", Some("download"));
             return;
         }
 
@@ -1613,9 +1677,24 @@ fn step_line(view: &mut ViewBuilder, name: &str, step: &setup::Step, unknown: &s
     view.toned_text(&line, TextStyle::Body, tone);
 }
 
+/// Asks Lathe which folders the active window has, and checks the ones
+/// Codacy's language server hasn't started in for a configuration.
+fn follow_active_window() {
+    let folders = lathe::window_folders().unwrap_or_else(|error| {
+        eprintln!("Codacy: couldn't read the window's folders: {error}");
+        Vec::new()
+    });
+    setup::set_window_folders(folders);
+    for folder in setup::window_folders() {
+        if matches!(folder.configured, setup::Step::Unknown) {
+            setup::check_configured(&folder.root);
+        }
+    }
+}
+
 /// Checks each folder for a Codacy configuration again.
 fn recheck_setup() {
-    for folder in setup::folders() {
+    for folder in setup::window_folders() {
         setup::check_configured(&folder.root);
     }
 }
@@ -1841,6 +1920,7 @@ fn load_cloud(panel: &mut Panel, force: bool) {
     let Some(token) = project.token.clone() else {
         return;
     };
+    panel.switch_cloud_project(&project.root);
     let filters = panel.cloud.filters.clone();
     let loaded_for = Some((project.root.clone(), filters.clone()));
     if !force && panel.cloud.loaded == loaded_for {
@@ -1944,8 +2024,9 @@ pub fn register() -> lathe::Result<()> {
                 panel.stale = true;
                 return Ok(());
             }
+            follow_active_window();
             // A setup finishing shows up as its first results; catch it.
-            for folder in setup::folders() {
+            for folder in setup::window_folders() {
                 if !matches!(folder.configured, setup::Step::Done(_)) {
                     setup::check_configured(&folder.root);
                 }
@@ -1962,6 +2043,8 @@ pub fn register() -> lathe::Result<()> {
             match event {
                 SurfaceEvent::ViewShown(view_id) if view_id == PANEL_ID => {
                     panel.shown = true;
+                    follow_active_window();
+                    panel.follow_window();
                     recheck_setup();
                     if panel.stale || panel.files.is_empty() {
                         reload(&mut panel);
@@ -1974,6 +2057,23 @@ pub fn register() -> lathe::Result<()> {
                 }
                 _ => Ok(()),
             }
+        }
+    });
+
+    // Each window keeps showing what the panel drew while it was active, so
+    // drawing for the newly active window leaves the others as they were.
+    lathe::on_window_changed({
+        let panel = panel.clone();
+        move || {
+            let mut panel = panel.borrow_mut();
+            follow_active_window();
+            if !panel.shown {
+                panel.stale = true;
+                return Ok(());
+            }
+            reload(&mut panel);
+            panel.follow_window();
+            redraw(&panel)
         }
     });
 
@@ -2027,6 +2127,9 @@ pub fn register() -> lathe::Result<()> {
                 if panel.mode == Mode::Cloud {
                     load_cloud(&mut panel, false);
                 }
+            }
+            ("cloud-load", ViewEvent::Clicked) => {
+                load_cloud(&mut panel, false);
             }
             ("cloud-project", ViewEvent::Selected(root)) => {
                 panel.cloud.root = Some(root.clone());
@@ -2137,7 +2240,7 @@ pub fn register() -> lathe::Result<()> {
                 }
             }
             ("setup-toggle", ViewEvent::Clicked | ViewEvent::Toggled(_)) => {
-                let expanded = panel.setup_expanded(&setup::folders());
+                let expanded = panel.setup_expanded(&setup::window_folders());
                 panel.setup_expanded = Some(!expanded);
             }
             (id, ViewEvent::Clicked) if id.starts_with(SETUP_RUN_PREFIX) => {
@@ -2875,6 +2978,101 @@ mod tests {
                 .iter()
                 .any(|text| text.starts_with("Open a file Codacy analyzes"))
         );
+        cloud::set_projects_for_test(Vec::new());
+    }
+
+    fn project(root: &str, name: &str) -> cloud::Project {
+        cloud::Project {
+            root: root.to_string(),
+            repository: cloud::Repository {
+                provider: "gh",
+                organization: "paterschris".to_string(),
+                name: name.to_string(),
+            },
+            token: Some("token".to_string()),
+        }
+    }
+
+    #[test]
+    fn only_the_active_windows_folders_show() {
+        use setup::Step;
+        let done = |text: &str| Step::Done(text.to_string());
+        setup::set_for_test(vec![
+            setup::folder_for_test("/work/lathe", done("found"), done("found"), done("set up")),
+            setup::folder_for_test(
+                "/work/app",
+                done("found"),
+                done("found"),
+                Step::Needed("Codacy isn't set up in this folder yet".to_string()),
+            ),
+        ]);
+        cloud::set_projects_for_test(vec![
+            project("/work/lathe", "lathe"),
+            project("/work/app", "app"),
+        ]);
+        setup::set_window_folders(vec!["/work/app/".to_string()]);
+        let panel = Panel::default();
+        let texts = view_texts(&panel);
+        assert!(
+            texts.contains(&"Setup · 1 folder needs attention".to_string()),
+            "{texts:#?}"
+        );
+        assert!(texts.contains(&"✓ Repository: paterschris/app on GitHub".to_string()));
+        assert!(
+            !texts.iter().any(|text| text.contains("lathe")),
+            "another window's folder: {texts:#?}"
+        );
+
+        // A window folder Codacy hasn't started in still gets its steps.
+        setup::set_window_folders(vec!["/work/new".to_string()]);
+        let texts = view_texts(&panel);
+        assert!(texts.contains(&"Setup · 1 folder needs attention".to_string()));
+        assert!(
+            texts.contains(
+                &"· Language server: starts when you open a file it analyzes".to_string()
+            )
+        );
+
+        // Local issues are only the window's, by folder, not by name prefix.
+        setup::set_window_folders(vec!["/work/ap".to_string()]);
+        let mut panel = Panel::default();
+        panel.set_files(vec![file("a.rs", Vec::new())]);
+        assert!(panel.files.is_empty());
+        setup::set_window_folders(vec!["/work/app".to_string()]);
+        panel.set_files(vec![file("a.rs", Vec::new())]);
+        assert_eq!(panel.files.len(), 1);
+
+        // Without a known window, everything shows, as before.
+        setup::set_window_folders(Vec::new());
+        assert_eq!(cloud::projects().len(), 2);
+        cloud::set_projects_for_test(Vec::new());
+        setup::set_for_test(Vec::new());
+    }
+
+    #[test]
+    fn switching_windows_keeps_each_projects_cloud_issues() {
+        let mut panel = Panel::default();
+        panel.cloud.group_by = GroupBy::Category;
+        panel.cloud.loaded = Some(("/work/lathe".to_string(), cloud::Filters::default()));
+        panel.cloud.open = vec![cloud_issue("a.rs", 1, "Error", "Security", "lathe's")];
+        panel.cloud.issues = panel.cloud.open.clone();
+
+        assert!(!panel.switch_cloud_project("/work/app"), "never loaded");
+        assert!(panel.cloud.issues.is_empty());
+        assert_eq!(panel.cloud.group_by, GroupBy::Category, "kept the grouping");
+        let texts = {
+            cloud::set_projects_for_test(vec![project("/work/app", "app")]);
+            panel.mode = Mode::Cloud;
+            view_texts(&panel)
+        };
+        assert!(texts.contains(&"[cloud-load]".to_string()), "{texts:#?}");
+        panel.cloud.loaded = Some(("/work/app".to_string(), cloud::Filters::default()));
+
+        assert!(panel.switch_cloud_project("/work/lathe"));
+        assert_eq!(panel.cloud.issues.len(), 1);
+        assert_eq!(panel.cloud.issues[0].message, "lathe's");
+        assert!(panel.switch_cloud_project("/work/app"));
+        assert!(panel.cloud.issues.is_empty());
         cloud::set_projects_for_test(Vec::new());
     }
 

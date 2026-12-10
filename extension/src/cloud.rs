@@ -92,8 +92,16 @@ pub fn provider_name(provider: &str) -> &'static str {
 }
 
 /// Why folders Codacy's language server started for aren't in the Cloud view.
+/// Why folders in the active window can't be shown on Codacy Cloud.
 pub fn problems() -> Vec<String> {
-    PROBLEMS.with(|problems| problems.borrow().values().cloned().collect())
+    PROBLEMS.with(|problems| {
+        problems
+            .borrow()
+            .iter()
+            .filter(|(root, _)| crate::setup::in_window(root))
+            .map(|(_, problem)| problem.clone())
+            .collect()
+    })
 }
 
 fn folder_name(root: &str) -> &str {
@@ -203,9 +211,16 @@ pub fn set_projects_for_test(projects: Vec<Project>) {
     });
 }
 
-/// Projects seen so far, by folder path.
+/// Projects seen so far in the active window's folders, by folder path.
 pub fn projects() -> Vec<Project> {
-    PROJECTS.with(|projects| projects.borrow().values().cloned().collect())
+    PROJECTS.with(|projects| {
+        projects
+            .borrow()
+            .values()
+            .filter(|project| crate::setup::in_window(&project.root))
+            .cloned()
+            .collect()
+    })
 }
 
 /// The `url` of `[remote "origin"]` in a `.git/config`.
