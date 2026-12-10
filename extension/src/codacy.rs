@@ -24,7 +24,7 @@ struct CodacyExtension {
 /// settings, so the extension never picks up a server it wasn't built and
 /// tested with. Moves only when the server changes; [`SERVER_ARCHIVE_SHA256`]
 /// moves with it.
-const SERVER_TAG: &str = "v0.1.1";
+const SERVER_TAG: &str = "v0.1.2";
 
 /// SHA-256 of each `codacy-lsp` archive in the [`SERVER_TAG`] release, as
 /// GitHub recorded them when the release was built. Checked against every
@@ -34,19 +34,19 @@ const SERVER_TAG: &str = "v0.1.1";
 const SERVER_ARCHIVE_SHA256: &[(&str, &str)] = &[
     (
         "codacy-lsp-aarch64-apple-darwin.tar.gz",
-        "41645570811f8387ec158bcd1555d4fb14927f69320049d5d129afaf55206ab6",
+        "9d0d8dd71fb0d601733c89d55379392c63103ebad4cde956c6fd903ec4bbe921",
     ),
     (
         "codacy-lsp-x86_64-apple-darwin.tar.gz",
-        "af31c8345e150230f8ea81cbac01f0a379ae9e6d46430d5d1fe7e4c2152f748d",
+        "46f7da5ca88fcedacb1af36e9a463e17ca6da5b3e2bf3ac769fc172dc29089f4",
     ),
     (
         "codacy-lsp-aarch64-unknown-linux-gnu.tar.gz",
-        "5a4851f982274ff228795d6755ede43506220f68669b71455a4466a84dfec8e5",
+        "d2148c896865f8c7d5357f2198058ea6387e4e1095067f43df7647e9e81de8ef",
     ),
     (
         "codacy-lsp-x86_64-unknown-linux-gnu.tar.gz",
-        "e7d33940842f8c4ce8d5497fe30fbb3d35ef62938b0703153cce126b07b5bcdb",
+        "222e745cd92a1f47898af76f80d72be90bde89a599cb0754160cb64aabc9f262",
     ),
 ];
 
