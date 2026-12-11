@@ -1,6 +1,6 @@
 id = "codacy-lathe"
 name = "Codacy for Lathe"
-version = "0.2.0"
+version = "0.2.1"
 schema_version = 1
 authors = ["Chris Paterson"]
 description = "Runs Codacy CLI analysis on files as you open and save them, and shows the results as diagnostics. Not affiliated with Codacy."
