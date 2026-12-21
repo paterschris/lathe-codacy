@@ -33,9 +33,25 @@ impl Repository {
         format!("{}/{}", self.organization, self.name)
     }
 
-    fn api_path(&self) -> String {
+    /// The repository under `/organizations`, where Codacy keeps actions
+    /// such as reanalyzing a commit.
+    fn repository_path(&self) -> String {
         format!(
-            "/analysis/organizations/{}/{}/repositories/{}",
+            "/organizations/{}/{}/repositories/{}",
+            self.provider,
+            encode_path_segment(&self.organization),
+            encode_path_segment(&self.name)
+        )
+    }
+
+    /// The repository under `/analysis`, where Codacy keeps its results.
+    fn api_path(&self) -> String {
+        format!("/analysis{}", self.repository_path())
+    }
+
+    fn web_base(&self) -> String {
+        format!(
+            "https://app.codacy.com/{}/{}/{}",
             self.provider,
             encode_path_segment(&self.organization),
             encode_path_segment(&self.name)
@@ -43,12 +59,11 @@ impl Repository {
     }
 
     pub fn web_url(&self) -> String {
-        format!(
-            "https://app.codacy.com/{}/{}/{}/issues",
-            self.provider,
-            encode_path_segment(&self.organization),
-            encode_path_segment(&self.name)
-        )
+        format!("{}/issues", self.web_base())
+    }
+
+    pub fn pull_request_web_url(&self, number: u32) -> String {
+        format!("{}/pull-requests/{number}/issues", self.web_base())
     }
 }
 
@@ -116,6 +131,32 @@ fn folder_name(root: &str) -> &str {
 /// folder, which the manifest leaves as `*`.
 fn git_origin_arguments(root: &str) -> [&str; 5] {
     ["-C", root, "remote", "get-url", "origin"]
+}
+
+/// The arguments for asking git which branch is checked out. Like
+/// [`git_origin_arguments`], they must match `extension.toml`.
+fn git_branch_arguments(root: &str) -> [&str; 4] {
+    ["-C", root, "branch", "--show-current"]
+}
+
+/// The branch checked out in folder `root`, to point out its pull request.
+/// `None` when git can't tell, or HEAD is detached.
+pub fn current_branch(root: &str) -> Option<String> {
+    let mut command = zed::process::Command::new("git").args(git_branch_arguments(root));
+    if let Some(path) = crate::setup::shell_path(root) {
+        command = command.env("PATH", path);
+    }
+    match command.output() {
+        Ok(output) if output.status == Some(0) => {
+            let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            (!branch.is_empty()).then_some(branch)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            eprintln!("Codacy: couldn't ask git for the current branch: {error}");
+            None
+        }
+    }
 }
 
 /// The URL of the folder's `origin` remote. Asks git, because extensions
@@ -330,6 +371,10 @@ pub fn http_send(
     }
 }
 
+/// What a request Codacy answered with 409 Conflict fails with.
+pub const CONFLICT: &str =
+    "Codacy refused, because it conflicts with how the repository is set up.";
+
 /// Lathe reports failed requests as "failed to fetch '<url>': status code
 /// <n>". Turns the codes that have a fix into one.
 fn explain_http_error(error: &str) -> String {
@@ -345,6 +390,7 @@ fn explain_http_error(error: &str) -> String {
         Some(404) => {
             "This repository isn't on Codacy Cloud, or your account can't see it.".to_string()
         }
+        Some(409) => CONFLICT.to_string(),
         Some(429) => "Codacy is rate limiting requests. Try again in a minute.".to_string(),
         _ => format!("Couldn't reach Codacy: {error}"),
     }
@@ -395,6 +441,8 @@ pub struct Issue {
     pub level: String,
     pub category: String,
     pub tool: String,
+    /// Codacy's id for the tool, for turning the pattern off.
+    pub tool_uuid: String,
     pub pattern: String,
     /// The code on the line when Codacy analyzed it.
     pub line_text: Option<String>,
@@ -477,6 +525,10 @@ struct IssueData {
 
 impl IssueData {
     fn into_issue(self) -> Issue {
+        let (tool, tool_uuid) = self
+            .tool_info
+            .map(|tool| (tool.name, tool.uuid))
+            .unwrap_or_default();
         Issue {
             id: self.issue_id,
             file_path: self.file_path,
@@ -484,7 +536,8 @@ impl IssueData {
             message: self.message,
             level: self.pattern_info.level,
             category: self.pattern_info.category,
-            tool: self.tool_info.map(|tool| tool.name).unwrap_or_default(),
+            tool,
+            tool_uuid,
             pattern: self.pattern_info.id,
             line_text: self.line_text,
         }
@@ -501,6 +554,8 @@ struct PatternInfo {
 #[derive(Deserialize)]
 struct ToolInfo {
     name: String,
+    #[serde(default)]
+    uuid: String,
 }
 
 #[derive(Deserialize)]
@@ -729,6 +784,435 @@ pub fn fetch_issues(
     })
 }
 
+/// Which pull requests to list. Codacy lists open ones unless asked for
+/// merged ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PullRequestState {
+    #[default]
+    Open,
+    Merged,
+}
+
+/// Most pull requests listed at once: Codacy's newest first.
+pub const MAX_PULL_REQUESTS: u32 = 100;
+/// Most new issues loaded for one pull request.
+pub const MAX_PULL_REQUEST_ISSUES: usize = 1000;
+
+/// A pull request and what Codacy made of its latest analyzed commit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PullRequest {
+    pub number: u32,
+    pub title: String,
+    pub author: String,
+    /// "Open" or "Closed", as Codacy sends it.
+    pub status: String,
+    /// When it last changed (ISO 8601).
+    pub updated: String,
+    /// The pull request on GitHub, GitLab or Bitbucket.
+    pub url: String,
+    pub head_commit: Option<String>,
+    pub origin_branch: Option<String>,
+    pub target_branch: Option<String>,
+    pub analyzing: bool,
+    /// Why Codacy can't analyze it, when it can't.
+    pub not_analyzable: Option<String>,
+    /// Whether it passes the repository's quality gates; `None` until it's
+    /// analyzed.
+    pub up_to_standards: Option<bool>,
+    pub new_issues: Option<u32>,
+    pub fixed_issues: Option<u32>,
+    pub delta_complexity: Option<i64>,
+    pub delta_clones: Option<i64>,
+    /// The quality gates it fails, described for people.
+    pub failed_gates: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRequestWithAnalysis {
+    #[serde(default)]
+    is_analysing: bool,
+    is_up_to_standards: Option<bool>,
+    new_issues: Option<u32>,
+    fixed_issues: Option<u32>,
+    delta_complexity: Option<i64>,
+    delta_clones_count: Option<i64>,
+    pull_request: PullRequestData,
+    meta: Option<AnalysisMeta>,
+    quality: Option<GateResults>,
+    coverage: Option<GateResults>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRequestData {
+    number: u32,
+    title: String,
+    #[serde(default)]
+    updated: String,
+    #[serde(default)]
+    status: String,
+    owner: Option<PullRequestOwner>,
+    #[serde(default)]
+    git_href: String,
+    head_commit_sha: Option<String>,
+    origin_branch: Option<String>,
+    target_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullRequestOwner {
+    name: Option<String>,
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnalysisMeta {
+    #[serde(default = "analyzable_by_default")]
+    analyzable: bool,
+    reason: Option<String>,
+}
+
+fn analyzable_by_default() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateResults {
+    delta_complexity: Option<i64>,
+    delta_clones_count: Option<i64>,
+    #[serde(default)]
+    result_reasons: Option<Vec<GateResult>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateResult {
+    gate: String,
+    #[serde(default)]
+    is_up_to_standards: bool,
+    expected_threshold: Option<GateThreshold>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateThreshold {
+    threshold: Option<f64>,
+    minimum_severity: Option<String>,
+}
+
+/// A gate's threshold for people: `0`, not `0.0`.
+fn threshold_number(threshold: Option<f64>) -> String {
+    match threshold {
+        Some(value) if value.fract() == 0.0 => format!("{value:.0}"),
+        Some(value) => value.to_string(),
+        None => "?".to_string(),
+    }
+}
+
+/// What a failed quality gate asks for, in words.
+fn describe_gate(result: &GateResult) -> String {
+    let threshold = result
+        .expected_threshold
+        .as_ref()
+        .and_then(|expected| expected.threshold);
+    let limit = threshold_number(threshold);
+    let severity = result
+        .expected_threshold
+        .as_ref()
+        .and_then(|expected| expected.minimum_severity.as_deref())
+        .filter(|severity| *severity != "Info")
+        .map(|severity| format!(" at {severity} or above"))
+        .unwrap_or_default();
+    match result.gate.as_str() {
+        "issueThreshold" => format!("New issues{severity}: at most {limit} allowed"),
+        "securityIssueThreshold" => {
+            format!("New security issues{severity}: at most {limit} allowed")
+        }
+        "duplicationThreshold" => format!("New duplicated blocks: at most {limit} allowed"),
+        "complexityThreshold" => format!("Added complexity: at most {limit} allowed"),
+        "coverageThreshold" => format!("Coverage change: at least {limit}% required"),
+        "diffCoverageThreshold" => format!("Coverage of changed lines: at least {limit}% required"),
+        gate => format!("{gate}: threshold {limit}"),
+    }
+}
+
+impl PullRequestWithAnalysis {
+    fn into_pull_request(self) -> PullRequest {
+        let failed_gates = [&self.quality, &self.coverage]
+            .into_iter()
+            .flatten()
+            .flat_map(|results| results.result_reasons.iter().flatten())
+            .filter(|result| !result.is_up_to_standards)
+            .map(describe_gate)
+            .collect();
+        let quality = self.quality.as_ref();
+        let data = self.pull_request;
+        let meta = self.meta;
+        PullRequest {
+            number: data.number,
+            title: data.title,
+            author: data
+                .owner
+                .and_then(|owner| owner.username.or(owner.name))
+                .unwrap_or_default(),
+            status: data.status,
+            updated: data.updated,
+            url: data.git_href,
+            head_commit: data.head_commit_sha.filter(|sha| !sha.is_empty()),
+            origin_branch: data.origin_branch,
+            target_branch: data.target_branch,
+            analyzing: self.is_analysing,
+            not_analyzable: meta.filter(|meta| !meta.analyzable).map(|meta| {
+                meta.reason
+                    .unwrap_or_else(|| "Codacy can't analyze it".to_string())
+            }),
+            up_to_standards: self.is_up_to_standards,
+            new_issues: self.new_issues,
+            fixed_issues: self.fixed_issues,
+            delta_complexity: self
+                .delta_complexity
+                .or_else(|| quality.and_then(|quality| quality.delta_complexity)),
+            delta_clones: self
+                .delta_clones_count
+                .or_else(|| quality.and_then(|quality| quality.delta_clones_count)),
+            failed_gates,
+        }
+    }
+}
+
+/// The repository's open or merged pull requests, newest first, up to
+/// [`MAX_PULL_REQUESTS`], and how many there are.
+pub fn fetch_pull_requests(
+    repository: &Repository,
+    state: PullRequestState,
+    send: &mut Send,
+) -> Result<(Vec<PullRequest>, u64), String> {
+    #[derive(Deserialize)]
+    struct PullRequestsResponse {
+        data: Vec<PullRequestWithAnalysis>,
+        pagination: Option<Pagination>,
+    }
+
+    let mut url = format!(
+        "{}/pull-requests?limit={MAX_PULL_REQUESTS}",
+        repository.api_path()
+    );
+    if state == PullRequestState::Merged {
+        url.push_str("&search=merged");
+    }
+    let response: PullRequestsResponse =
+        parse(&send(Method::Get, &url, None)?, "pull request list")?;
+    let pull_requests = response
+        .data
+        .into_iter()
+        .map(PullRequestWithAnalysis::into_pull_request)
+        .collect::<Vec<_>>();
+    let total = response
+        .pagination
+        .and_then(|pagination| pagination.total)
+        .unwrap_or(pull_requests.len() as u64)
+        .max(pull_requests.len() as u64);
+    Ok((pull_requests, total))
+}
+
+/// The issues a pull request adds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestIssues {
+    /// False while Codacy hasn't analyzed the pull request's latest commit,
+    /// when it sends no issues.
+    pub analyzed: bool,
+    pub issues: Vec<Issue>,
+    /// How many there are, which can be more than were loaded.
+    pub total: u64,
+}
+
+/// Loads up to [`MAX_PULL_REQUEST_ISSUES`] of the issues pull request
+/// `number` adds, page by page.
+pub fn fetch_pull_request_issues(
+    repository: &Repository,
+    number: u32,
+    send: &mut Send,
+) -> Result<PullRequestIssues, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DeltaIssue {
+        commit_issue: IssueData,
+    }
+    #[derive(Deserialize)]
+    struct PullRequestIssuesResponse {
+        #[serde(default)]
+        analyzed: bool,
+        data: Vec<DeltaIssue>,
+        pagination: Option<Pagination>,
+    }
+
+    let path = format!("{}/pull-requests/{number}/issues", repository.api_path());
+    let mut loaded = PullRequestIssues::default();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut url = format!("{path}?status=new&limit={PAGE_SIZE}");
+        if let Some(cursor) = &cursor {
+            url.push_str(&format!("&cursor={}", encode_path_segment(cursor)));
+        }
+        let page: PullRequestIssuesResponse =
+            parse(&send(Method::Get, &url, None)?, "pull request issue list")?;
+        loaded.analyzed = page.analyzed;
+        let page_was_empty = page.data.is_empty();
+        loaded.issues.extend(
+            page.data
+                .into_iter()
+                .map(|delta| delta.commit_issue.into_issue()),
+        );
+        let pagination = page.pagination;
+        loaded.total = pagination
+            .as_ref()
+            .and_then(|pagination| pagination.total)
+            .unwrap_or(loaded.total);
+        cursor = pagination.and_then(|pagination| pagination.cursor);
+        if cursor.is_none() || page_was_empty || loaded.issues.len() >= MAX_PULL_REQUEST_ISSUES {
+            break;
+        }
+    }
+    loaded.issues.truncate(MAX_PULL_REQUEST_ISSUES);
+    loaded.total = loaded.total.max(loaded.issues.len() as u64);
+    Ok(loaded)
+}
+
+/// How a pattern is set up in a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternSetup {
+    pub enabled: bool,
+    /// The coding standards that turn it on. A repository can't turn off a
+    /// pattern a standard turns on; that takes changing the standard.
+    pub standards: Vec<String>,
+}
+
+fn pattern_path(repository: &Repository, tool_uuid: &str) -> String {
+    format!(
+        "{}/tools/{}",
+        repository.api_path(),
+        encode_path_segment(tool_uuid)
+    )
+}
+
+/// How `pattern` of tool `tool_uuid` is set up in the repository.
+pub fn fetch_pattern(
+    repository: &Repository,
+    tool_uuid: &str,
+    pattern: &str,
+    send: &mut Send,
+) -> Result<PatternSetup, String> {
+    #[derive(Deserialize)]
+    struct Standard {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Configured {
+        enabled: bool,
+        #[serde(default)]
+        enabled_by: Option<Vec<Standard>>,
+    }
+    #[derive(Deserialize)]
+    struct PatternResponse {
+        data: Configured,
+    }
+
+    let url = format!(
+        "{}/patterns/{}",
+        pattern_path(repository, tool_uuid),
+        encode_path_segment(pattern)
+    );
+    let response: PatternResponse = parse(&send(Method::Get, &url, None)?, "pattern")?;
+    Ok(PatternSetup {
+        enabled: response.data.enabled,
+        standards: response
+            .data
+            .enabled_by
+            .unwrap_or_default()
+            .into_iter()
+            .map(|standard| standard.name)
+            .collect(),
+    })
+}
+
+/// Turns `pattern` of tool `tool_uuid` off in the repository, so Codacy
+/// stops reporting it from the next analysis on.
+pub fn disable_pattern(
+    repository: &Repository,
+    tool_uuid: &str,
+    pattern: &str,
+    send: &mut Send,
+) -> Result<(), String> {
+    send(
+        Method::Patch,
+        &pattern_path(repository, tool_uuid),
+        Some(&serde_json::json!({ "patterns": [{ "id": pattern, "enabled": false }] })),
+    )?;
+    Ok(())
+}
+
+/// Has Codacy skip the file at `path` (relative to the repository) from now
+/// on.
+pub fn ignore_file(repository: &Repository, path: &str, send: &mut Send) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Failed {
+        message: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct IgnoreRulesResponse {
+        #[serde(default)]
+        failed: Vec<Failed>,
+    }
+
+    let body = serde_json::json!({
+        "rules": [{
+            "path": path,
+            "type": "file",
+            "reason": "Ignored from the Codacy panel in Lathe",
+        }]
+    });
+    let url = format!("{}/ignore-rules", repository.repository_path());
+    let response = match send(Method::Post, &url, Some(&body)) {
+        Ok(response) => response,
+        // Codacy takes no ignore rules from its API for a repository that
+        // has a configuration file: the file is where they go.
+        Err(error) if error == CONFLICT => {
+            return Err(format!(
+                "This repository has a Codacy configuration file (such as .codacy.yml), so \
+                 Codacy only takes ignored files from it. Add {path} under exclude_paths there."
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let response: IgnoreRulesResponse = parse(&response, "ignore rule result")?;
+    match response.failed.into_iter().next() {
+        Some(failed) => Err(failed
+            .message
+            .unwrap_or_else(|| "Codacy didn't add the rule.".to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Asks Codacy to analyze `commit` again, such as a pull request's head
+/// commit. Codacy queues it and answers right away; the result shows up
+/// once the analysis finishes.
+pub fn reanalyze_commit(
+    repository: &Repository,
+    commit: &str,
+    send: &mut Send,
+) -> Result<(), String> {
+    let path = format!("{}/reanalyzeCommit", repository.repository_path());
+    send(
+        Method::Post,
+        &path,
+        Some(&serde_json::json!({ "commitUuid": commit })),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,23 +1254,32 @@ mod tests {
         let manifest: toml::Value =
             toml::from_str(include_str!("../extension.toml")).expect("extension.toml parses");
         let capabilities = manifest["capabilities"].as_array().expect("capabilities");
-        let git = capabilities
+        let allowed_git_runs = capabilities
             .iter()
-            .find(|capability| {
+            .filter(|capability| {
                 capability["kind"].as_str() == Some("process:exec")
                     && capability["command"].as_str() == Some("git")
             })
-            .expect("a process:exec capability for git");
-        let allowed = git["args"]
-            .as_array()
-            .expect("args")
-            .iter()
-            .map(|arg| arg.as_str().expect("string arg"))
+            .map(|capability| {
+                capability["args"]
+                    .as_array()
+                    .expect("args")
+                    .iter()
+                    .map(|arg| arg.as_str().expect("string arg"))
+                    .collect::<Vec<_>>()
+            })
             .collect::<Vec<_>>();
-        let used = git_origin_arguments("/Users/me/my project");
-        assert_eq!(allowed.len(), used.len());
-        for (allowed, used) in allowed.iter().zip(used) {
-            assert!(*allowed == "*" || *allowed == used, "{allowed} vs {used}");
+        let root = "/Users/me/my project";
+        let runs: [&[&str]; 2] = [&git_origin_arguments(root), &git_branch_arguments(root)];
+        for used in runs {
+            let allowed = allowed_git_runs.iter().any(|allowed| {
+                allowed.len() == used.len()
+                    && allowed
+                        .iter()
+                        .zip(used)
+                        .all(|(allowed, used)| *allowed == "*" || allowed == used)
+            });
+            assert!(allowed, "extension.toml doesn't allow git {used:?}");
         }
     }
 
@@ -1095,6 +1588,279 @@ mod tests {
             codacy.requests[1].1,
             "/analysis/organizations/gh/paterschris/repositories/lathe/issues/overview"
         );
+    }
+
+    /// PR #67 on lathe as Codacy sent it on 2026-12-21.
+    fn pull_request_67() -> serde_json::Value {
+        serde_json::json!({
+            "isAnalysing": false,
+            "pullRequest": {
+                "id": 25771025,
+                "number": 67,
+                "updated": "2026-12-21T15:16:45Z",
+                "status": "Open",
+                "repository": "lathe",
+                "title": "Let custom edit-prediction servers suggest edits away from the cursor",
+                "owner": { "name": "coledeb", "avatarUrl": "https://example.com/a.png" },
+                "gitHref": "https://github.com/paterschris/lathe/pull/67",
+                "headCommitSha": "1d7e32672214206b00b0b51fd8a8a0a51104915c",
+                "commonAncestorCommitSha": "8e36fedd1da66c48d7a4275e14e1bd719b73496e",
+                "originBranch": "edit-prediction-structured-custom-server",
+                "targetBranch": "main"
+            },
+            "meta": { "analyzable": true },
+            "isUpToStandards": false,
+            "newIssues": 3,
+            "fixedIssues": 0,
+            "deltaClonesCount": 31,
+            "coverage": {
+                "diffCoverage": { "cause": "MissingRequirements" },
+                "isUpToStandards": true,
+                "resultReasons": []
+            },
+            "quality": {
+                "newIssues": 3,
+                "fixedIssues": 0,
+                "deltaComplexity": 91,
+                "deltaClonesCount": 31,
+                "isUpToStandards": false,
+                "resultReasons": [{
+                    "gate": "issueThreshold",
+                    "expectedThreshold": { "threshold": 0, "minimumSeverity": "Info" },
+                    "isUpToStandards": false,
+                    "expected": 0
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn lists_pull_requests_with_their_gates() {
+        let mut never_analyzed = pull_request_67();
+        never_analyzed["pullRequest"]["number"] = serde_json::json!(70);
+        never_analyzed["meta"] = serde_json::json!({ "analyzable": false, "reason": "Too big" });
+        for field in [
+            "isUpToStandards",
+            "newIssues",
+            "fixedIssues",
+            "quality",
+            "coverage",
+        ] {
+            never_analyzed
+                .as_object_mut()
+                .expect("an object")
+                .remove(field);
+        }
+        let mut codacy = FakeCodacy::new(vec![serde_json::json!({
+            "data": [pull_request_67(), never_analyzed],
+            "pagination": { "limit": 100, "total": 2 }
+        })]);
+        let (pull_requests, total) =
+            fetch_pull_requests(&lathe(), PullRequestState::Open, &mut codacy.send())
+                .expect("listing");
+        assert_eq!(total, 2);
+        let first = &pull_requests[0];
+        assert_eq!(first.number, 67);
+        assert_eq!(first.author, "coledeb");
+        assert_eq!(first.up_to_standards, Some(false));
+        assert_eq!(first.new_issues, Some(3));
+        assert_eq!(first.delta_complexity, Some(91));
+        assert_eq!(first.delta_clones, Some(31));
+        assert_eq!(
+            first.head_commit.as_deref(),
+            Some("1d7e32672214206b00b0b51fd8a8a0a51104915c")
+        );
+        assert_eq!(first.failed_gates, vec!["New issues: at most 0 allowed"]);
+        assert_eq!(first.not_analyzable, None);
+        let second = &pull_requests[1];
+        assert_eq!(second.up_to_standards, None);
+        assert_eq!(second.not_analyzable.as_deref(), Some("Too big"));
+        assert!(second.failed_gates.is_empty());
+        assert_eq!(
+            codacy.requests[0],
+            (
+                Method::Get,
+                "/analysis/organizations/gh/paterschris/repositories/lathe/pull-requests?limit=100"
+                    .to_string(),
+                None
+            )
+        );
+
+        let mut codacy = FakeCodacy::new(vec![serde_json::json!({ "data": [] })]);
+        let (merged, total) =
+            fetch_pull_requests(&lathe(), PullRequestState::Merged, &mut codacy.send())
+                .expect("listing merged");
+        assert!(merged.is_empty());
+        assert_eq!(total, 0);
+        assert!(codacy.requests[0].1.ends_with("?limit=100&search=merged"));
+    }
+
+    #[test]
+    fn describes_failed_gates() {
+        let gate = |gate: &str, threshold: f64, severity: Option<&str>| GateResult {
+            gate: gate.to_string(),
+            is_up_to_standards: false,
+            expected_threshold: Some(GateThreshold {
+                threshold: Some(threshold),
+                minimum_severity: severity.map(str::to_string),
+            }),
+        };
+        assert_eq!(
+            describe_gate(&gate("securityIssueThreshold", 0.0, Some("Warning"))),
+            "New security issues at Warning or above: at most 0 allowed"
+        );
+        assert_eq!(
+            describe_gate(&gate("diffCoverageThreshold", 72.5, None)),
+            "Coverage of changed lines: at least 72.5% required"
+        );
+        assert_eq!(
+            describe_gate(&gate("somethingNew", 4.0, None)),
+            "somethingNew: threshold 4"
+        );
+    }
+
+    #[test]
+    fn loads_the_issues_a_pull_request_adds() {
+        let delta = |path: &str, line: u32| serde_json::json!({ "commitIssue": issue(path, line), "deltaType": "Added" });
+        let mut codacy = FakeCodacy::new(vec![
+            serde_json::json!({
+                "analyzed": true,
+                "data": [delta("a.rs", 3), delta("b.rs", 7)],
+                "pagination": { "cursor": "next", "limit": 1000, "total": 3 }
+            }),
+            serde_json::json!({
+                "analyzed": true,
+                "data": [delta("c.rs", 1)],
+                "pagination": { "limit": 1000, "total": 3 }
+            }),
+        ]);
+        let loaded = fetch_pull_request_issues(&lathe(), 67, &mut codacy.send()).expect("issues");
+        assert!(loaded.analyzed);
+        assert_eq!(loaded.total, 3);
+        assert_eq!(
+            loaded
+                .issues
+                .iter()
+                .map(|issue| (issue.file_path.as_str(), issue.line))
+                .collect::<Vec<_>>(),
+            vec![("a.rs", 3), ("b.rs", 7), ("c.rs", 1)]
+        );
+        let base =
+            "/analysis/organizations/gh/paterschris/repositories/lathe/pull-requests/67/issues";
+        assert_eq!(
+            codacy.requests[0].1,
+            format!("{base}?status=new&limit=1000")
+        );
+        assert_eq!(
+            codacy.requests[1].1,
+            format!("{base}?status=new&limit=1000&cursor=next")
+        );
+
+        let mut codacy =
+            FakeCodacy::new(vec![serde_json::json!({ "analyzed": false, "data": [] })]);
+        let pending = fetch_pull_request_issues(&lathe(), 67, &mut codacy.send()).expect("pending");
+        assert!(!pending.analyzed);
+        assert!(pending.issues.is_empty());
+    }
+
+    #[test]
+    fn reanalyzes_a_commit() {
+        let mut codacy = FakeCodacy::new(vec![serde_json::json!(null)]);
+        reanalyze_commit(&lathe(), "1d7e326", &mut codacy.send()).expect("reanalyzing");
+        assert_eq!(
+            codacy.requests[0],
+            (
+                Method::Post,
+                "/organizations/gh/paterschris/repositories/lathe/reanalyzeCommit".to_string(),
+                Some(serde_json::json!({ "commitUuid": "1d7e326" }))
+            )
+        );
+        assert_eq!(
+            lathe().pull_request_web_url(67),
+            "https://app.codacy.com/gh/paterschris/lathe/pull-requests/67/issues"
+        );
+    }
+
+    #[test]
+    fn reads_a_patterns_setup_and_disables_it() {
+        let mut codacy = FakeCodacy::new(vec![
+            serde_json::json!({ "data": {
+                "enabled": true,
+                "isCustom": false,
+                "enabledBy": [{ "id": 177924, "name": "Default coding standard" }],
+                "parameters": [],
+                "patternDefinition": { "id": "Lizard_file-nloc-medium" }
+            } }),
+            serde_json::json!(null),
+        ]);
+        let tool = "76348462-84b3-409a-90d3-955e90abfb87";
+        let setup = fetch_pattern(
+            &lathe(),
+            tool,
+            "ESLint8_@typescript-eslint_no-shadow",
+            &mut codacy.send(),
+        )
+        .expect("pattern");
+        assert!(setup.enabled);
+        assert_eq!(setup.standards, vec!["Default coding standard"]);
+        assert_eq!(
+            codacy.requests[0].1,
+            format!(
+                "/analysis/organizations/gh/paterschris/repositories/lathe/tools/{tool}/patterns/\
+                 ESLint8_%40typescript-eslint_no-shadow"
+            )
+        );
+        disable_pattern(
+            &lathe(),
+            tool,
+            "Lizard_file-nloc-medium",
+            &mut codacy.send(),
+        )
+        .expect("disabling");
+        assert_eq!(
+            codacy.requests[1],
+            (
+                Method::Patch,
+                format!("/analysis/organizations/gh/paterschris/repositories/lathe/tools/{tool}"),
+                Some(
+                    serde_json::json!({ "patterns": [{ "id": "Lizard_file-nloc-medium", "enabled": false }] })
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn ignores_a_file_or_says_why_not() {
+        let mut codacy = FakeCodacy::new(vec![
+            serde_json::json!({ "successful": [{ "path": "src/a.rs" }], "failed": [] }),
+            serde_json::json!({ "successful": [], "failed": [{
+                "path": "src/b.rs", "type": "file", "error": "AlreadyCovered",
+                "message": "An organization rule already ignores it."
+            }] }),
+        ]);
+        ignore_file(&lathe(), "src/a.rs", &mut codacy.send()).expect("ignoring");
+        assert_eq!(
+            codacy.requests[0].1,
+            "/organizations/gh/paterschris/repositories/lathe/ignore-rules"
+        );
+        assert_eq!(
+            codacy.requests[0]
+                .2
+                .as_ref()
+                .map(|body| body["rules"][0]["type"].clone()),
+            Some(serde_json::json!("file"))
+        );
+        assert_eq!(
+            ignore_file(&lathe(), "src/b.rs", &mut codacy.send()),
+            Err("An organization rule already ignores it.".to_string())
+        );
+
+        let mut conflict = |_: Method, _: &str, _: Option<&serde_json::Value>| {
+            Err::<Vec<u8>, _>(CONFLICT.to_string())
+        };
+        let error = ignore_file(&lathe(), "src/c.rs", &mut conflict).expect_err("a conflict");
+        assert!(error.contains("exclude_paths"), "{error}");
+        assert_eq!(explain_http_error("status code 409"), CONFLICT);
     }
 
     #[test]

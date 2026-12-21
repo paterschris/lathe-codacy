@@ -194,15 +194,7 @@ pub fn note_cloud_access(root: &str, access: Result<(), String>) {
 /// request, and `.codacy` is usually git-ignored, which keeps it out of the
 /// files Lathe shows extensions anyway.
 pub fn check_configured(root: &str) {
-    // A folder the language server hasn't started in has no PATH recorded
-    // yet; any folder's will find `test`.
-    let path = FOLDERS.with(|folders| {
-        let folders = folders.borrow();
-        folders
-            .get(root)
-            .and_then(|folder| folder.path.clone())
-            .or_else(|| folders.values().find_map(|folder| folder.path.clone()))
-    });
+    let path = shell_path(root);
     let config = config_path(root);
     let mut command = zed::process::Command::new("test").args(test_arguments(&config));
     if let Some(path) = path {
@@ -216,6 +208,19 @@ pub fn check_configured(root: &str) {
         Err(error) => Step::Needed(format!("Couldn't check for .codacy/codacy.yaml: {error}")),
     };
     update(root, |folder| folder.configured = configured);
+}
+
+/// The user's shell PATH, for running programs in folder `root`. A folder
+/// the language server hasn't started in has none recorded yet; any
+/// folder's finds the same programs.
+pub fn shell_path(root: &str) -> Option<String> {
+    FOLDERS.with(|folders| {
+        let folders = folders.borrow();
+        folders
+            .get(root)
+            .and_then(|folder| folder.path.clone())
+            .or_else(|| folders.values().find_map(|folder| folder.path.clone()))
+    })
 }
 
 fn config_path(root: &str) -> String {

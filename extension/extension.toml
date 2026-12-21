@@ -1,6 +1,6 @@
 id = "codacy-lathe"
 name = "Codacy for Lathe"
-version = "0.2.1"
+version = "0.3.0"
 schema_version = 1
 authors = ["Chris Paterson"]
 description = "Runs Codacy CLI analysis on files as you open and save them, and shows the results as diagnostics. Not affiliated with Codacy."
@@ -51,6 +51,13 @@ languages = [
 kind = "process:exec"
 command = "git"
 args = ["-C", "*", "remote", "get-url", "origin"]
+
+# Finds the checked-out branch, to point out its pull request in the Pull
+# Requests view.
+[[capabilities]]
+kind = "process:exec"
+command = "git"
+args = ["-C", "*", "branch", "--show-current"]
 
 # Checks whether a project has a Codacy configuration, for the Setup
 # checklist in the panel.

@@ -2,6 +2,10 @@
 //! reported in the open projects, live as files are analyzed. "Codacy Cloud"
 //! lists the repository's open issues on Codacy Cloud: a backlog to work
 //! through. Both group issues by file and open an issue's location on click.
+//! "Pull Requests" lists the repository's pull requests on Codacy, with
+//! their quality gates and the issues each adds.
+
+mod pull_requests;
 
 use crate::{agent, cloud, setup};
 use lathe_extension_api::{
@@ -198,16 +202,29 @@ pub enum Mode {
     #[default]
     Local,
     Cloud,
+    PullRequests,
 }
 
 impl Mode {
-    const OPTIONS: [(&'static str, &'static str); 2] =
-        [("local", "Local Analysis"), ("cloud", "Codacy Cloud")];
+    const OPTIONS: [(&'static str, &'static str); 3] = [
+        ("local", "Local Analysis"),
+        ("cloud", "Codacy Cloud"),
+        ("pull-requests", "Pull Requests"),
+    ];
 
     fn value(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Cloud => "cloud",
+            Self::PullRequests => "pull-requests",
+        }
+    }
+
+    fn from_value(value: &str) -> Self {
+        match value {
+            "cloud" => Self::Cloud,
+            "pull-requests" => Self::PullRequests,
+            _ => Self::Local,
         }
     }
 }
@@ -333,6 +350,8 @@ pub struct Panel {
     /// Cloud issues loaded for other windows' projects, by folder, so
     /// switching windows shows them without asking Codacy again.
     cloud_stash: BTreeMap<String, CloudState>,
+    /// Each project's pull requests, by folder.
+    pull_requests: BTreeMap<String, pull_requests::PullRequestsState>,
     /// Whether the Setup checklist is open, once the user has toggled it;
     /// until then it's open while local analysis isn't ready.
     setup_expanded: Option<bool>,
@@ -484,6 +503,7 @@ impl Panel {
         match self.mode {
             Mode::Local => self.local_view(&mut view),
             Mode::Cloud => self.cloud_view(&mut view, None),
+            Mode::PullRequests => self.pull_requests_view(&mut view, None),
         }
         view.build()
     }
@@ -870,6 +890,8 @@ impl Panel {
         if let Some(project) = self.cloud_project(&projects) {
             self.switch_cloud_project(&project.root);
         }
+        // The filter may have changed while another window was active.
+        self.rebuild_pull_request_rows();
     }
 
     /// The project the Cloud view shows: the chosen one, or the first.
@@ -944,8 +966,11 @@ impl Panel {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// `progress` replaces the list while issues load: `(label, fraction)`.
-    fn cloud_view(&self, view: &mut ViewBuilder, progress: Option<(&str, Option<f32>)>) {
+    /// What the Cloud and Pull Requests views start with: the project to
+    /// show, a choice of project when the window has several, and what's
+    /// missing when Codacy can't be asked about any. Returns the project
+    /// when the view can go on to show `what` (such as "issues").
+    fn cloud_preamble(&self, view: &mut ViewBuilder, what: &str) -> Option<cloud::Project> {
         let projects = cloud::projects();
         let Some(project) = self.cloud_project(&projects) else {
             let problems = cloud::problems();
@@ -959,7 +984,7 @@ impl Panel {
             for problem in problems {
                 view.toned_text(&problem, TextStyle::Body, Tone::Warning);
             }
-            return;
+            return None;
         };
         if projects.len() > 1 {
             let options = projects
@@ -972,17 +997,25 @@ impl Panel {
                 .collect::<Vec<_>>();
             view.select("cloud-project", &options, Some(&project.root));
         }
-        let repository = &project.repository;
         if project.token.is_none() {
             view.markdown(&format!(
-                "To see **{}**'s issues on Codacy Cloud, set `{}` to an account API token \
+                "To see **{}**'s {what} on Codacy Cloud, set `{}` to an account API token \
                  in your shell profile (create one on Codacy under **My Account > Access \
                  management**), then quit and reopen Lathe.",
-                repository.display_name(),
+                project.repository.display_name(),
                 cloud::TOKEN_VARIABLE
             ));
-            return;
+            return None;
         }
+        Some(project)
+    }
+
+    /// `progress` replaces the list while issues load: `(label, fraction)`.
+    fn cloud_view(&self, view: &mut ViewBuilder, progress: Option<(&str, Option<f32>)>) {
+        let Some(project) = self.cloud_preamble(view, "issues") else {
+            return;
+        };
+        let repository = &project.repository;
         let loaded_here = self
             .cloud
             .loaded
@@ -1723,13 +1756,46 @@ fn redraw(panel: &Panel) -> lathe::Result<()> {
     lathe::update_view(PANEL_ID, &panel.view())
 }
 
+/// Shows progress in place of the Cloud or Pull Requests list while Codacy
+/// answers.
 fn redraw_with_progress(panel: &Panel, label: &str, fraction: Option<f32>) {
     let mut view = ViewBuilder::column();
     header(&mut view, panel.mode);
-    panel.cloud_view(&mut view, Some((label, fraction)));
+    let progress = Some((label, fraction));
+    match panel.mode {
+        Mode::PullRequests => panel.pull_requests_view(&mut view, progress),
+        Mode::Local | Mode::Cloud => panel.cloud_view(&mut view, progress),
+    }
     if let Err(error) = lathe::update_view(PANEL_ID, &view.build()) {
         eprintln!("Codacy: showing progress failed: {error}");
     }
+}
+
+/// Asks why `count` issues should be ignored on Codacy: one of
+/// [`cloud::IGNORE_REASONS`]' values, or `None` if the user backed out.
+fn ask_ignore_reason(count: usize) -> Result<Option<String>, String> {
+    let reasons = cloud::IGNORE_REASONS
+        .iter()
+        .map(|(value, label, explanation)| lathe::PickItem {
+            id: value.to_string(),
+            label: label.to_string(),
+            detail: Some(explanation.to_string()),
+        })
+        .collect::<Vec<_>>();
+    let question = if count == 1 {
+        "Ignore this issue on Codacy, for everyone, because it's…".to_string()
+    } else {
+        format!("Ignore these {count} issues on Codacy, for everyone, because they're…")
+    };
+    lathe::quick_pick(&question, &reasons).map_err(|error| format!("Couldn't ask why: {error}"))
+}
+
+/// "False positive" for "FalsePositive".
+fn ignore_reason_label(reason: &str) -> &str {
+    cloud::IGNORE_REASONS
+        .iter()
+        .find(|(value, ..)| *value == reason)
+        .map_or(reason, |(_, label, _)| label)
 }
 
 /// Asks why, then ignores the Cloud issues at `indexes` on Codacy. Returns
@@ -1751,35 +1817,16 @@ fn ignore_on_codacy(panel: &mut Panel, indexes: &[usize]) -> bool {
     if ids.is_empty() {
         return false;
     }
-    let reasons = cloud::IGNORE_REASONS
-        .iter()
-        .map(|(value, label, explanation)| lathe::PickItem {
-            id: value.to_string(),
-            label: label.to_string(),
-            detail: Some(explanation.to_string()),
-        })
-        .collect::<Vec<_>>();
-    let question = if ids.len() == 1 {
-        "Ignore this issue on Codacy, for everyone, because it's…".to_string()
-    } else {
-        format!(
-            "Ignore these {} issues on Codacy, for everyone, because they're…",
-            ids.len()
-        )
-    };
-    let reason = match lathe::quick_pick(&question, &reasons) {
+    let reason = match ask_ignore_reason(ids.len()) {
         Ok(Some(reason)) => reason,
         // Dismissed: nothing to do.
         Ok(None) => return false,
         Err(error) => {
-            panel.notice = Some((format!("Couldn't ask why: {error}"), Tone::Error));
+            panel.notice = Some((error, Tone::Error));
             return true;
         }
     };
-    let label = cloud::IGNORE_REASONS
-        .iter()
-        .find(|(value, ..)| *value == reason)
-        .map_or(reason.as_str(), |(_, label, _)| label);
+    let label = ignore_reason_label(&reason);
     let mut send = cloud::http_send(&token);
     match cloud::ignore_issues(
         &project.repository,
@@ -2082,6 +2129,9 @@ pub fn register() -> lathe::Result<()> {
         move |view_id, list_id, start, count| match (view_id, list_id) {
             (PANEL_ID, LIST_ID) => Ok(panel.borrow().rows(start, count)),
             (PANEL_ID, CLOUD_LIST_ID) => Ok(panel.borrow().cloud_rows(start, count)),
+            (PANEL_ID, pull_requests::PULL_REQUEST_LIST_ID) => {
+                Ok(panel.borrow().pull_request_rows(start, count))
+            }
             _ => Err(format!("unknown list {view_id}/{list_id}")),
         }
     });
@@ -2101,6 +2151,11 @@ pub fn register() -> lathe::Result<()> {
                     recheck_setup();
                     load_cloud(&mut panel, true);
                 }
+                Mode::PullRequests => {
+                    recheck_setup();
+                    panel.notice = None;
+                    pull_requests::load_pull_requests(&mut panel, true);
+                }
             },
             ("analyze-modified", ViewEvent::Clicked) => {
                 panel.notice = Some(match analyze_modified() {
@@ -2117,15 +2172,17 @@ pub fn register() -> lathe::Result<()> {
                 panel.filter = text.clone();
                 panel.rebuild_rows();
                 panel.rebuild_cloud_rows();
+                panel.rebuild_pull_request_rows();
             }
             ("mode", ViewEvent::Selected(value)) => {
-                panel.mode = if value == "cloud" {
-                    Mode::Cloud
-                } else {
-                    Mode::Local
-                };
-                if panel.mode == Mode::Cloud {
-                    load_cloud(&mut panel, false);
+                panel.mode = Mode::from_value(value);
+                match panel.mode {
+                    Mode::Local => {}
+                    Mode::Cloud => load_cloud(&mut panel, false),
+                    Mode::PullRequests => {
+                        pull_requests::load_pull_requests(&mut panel, false);
+                        panel.rebuild_pull_request_rows();
+                    }
                 }
             }
             ("cloud-load", ViewEvent::Clicked) => {
@@ -2133,7 +2190,61 @@ pub fn register() -> lathe::Result<()> {
             }
             ("cloud-project", ViewEvent::Selected(root)) => {
                 panel.cloud.root = Some(root.clone());
-                load_cloud(&mut panel, false);
+                if panel.mode == Mode::PullRequests {
+                    pull_requests::load_pull_requests(&mut panel, false);
+                    panel.rebuild_pull_request_rows();
+                } else {
+                    load_cloud(&mut panel, false);
+                }
+            }
+            ("pr-load", ViewEvent::Clicked) => {
+                pull_requests::load_pull_requests(&mut panel, false);
+            }
+            ("pr-state", ViewEvent::Selected(value)) => {
+                panel.notice = None;
+                pull_requests::choose_state(&mut panel, value);
+            }
+            (pull_requests::REANALYZE, ViewEvent::Clicked) => {
+                let Some(number) = panel.selected_pull_request() else {
+                    return Ok(());
+                };
+                pull_requests::reanalyze_pull_request(&mut panel, number);
+            }
+            (id, ViewEvent::MenuChosen(entry)) if entry == pull_requests::REANALYZE => {
+                let Some(number) = pull_requests::pull_request_number(id) else {
+                    return Ok(());
+                };
+                pull_requests::reanalyze_pull_request(&mut panel, number);
+            }
+            (id, ViewEvent::Clicked) if id.starts_with(pull_requests::PULL_REQUEST_ROW_PREFIX) => {
+                let Some(number) = pull_requests::pull_request_number(id) else {
+                    return Ok(());
+                };
+                if panel.click_pull_request(number) {
+                    redraw_with_progress(&panel, &format!("Loading #{number}'s issues…"), None);
+                    pull_requests::load_pull_request_issues(&mut panel, number);
+                }
+            }
+            (id, ViewEvent::Toggled(_))
+                if id.starts_with(pull_requests::PULL_REQUEST_ROW_PREFIX) =>
+            {
+                let Some(number) = pull_requests::pull_request_number(id) else {
+                    return Ok(());
+                };
+                if panel.toggle_pull_request(number) {
+                    redraw_with_progress(&panel, &format!("Loading #{number}'s issues…"), None);
+                    pull_requests::load_pull_request_issues(&mut panel, number);
+                }
+            }
+            (id, ViewEvent::Clicked)
+                if id.starts_with(pull_requests::PULL_REQUEST_ISSUE_ROW_PREFIX) =>
+            {
+                return pull_requests::issue_clicked(&mut panel, id);
+            }
+            (id, ViewEvent::MenuChosen(entry))
+                if id.starts_with(pull_requests::PULL_REQUEST_ISSUE_ROW_PREFIX) =>
+            {
+                pull_requests::issue_menu_chosen(&mut panel, id, entry)?;
             }
             ("cloud-level", ViewEvent::Selected(level)) => {
                 panel.cloud.filters.level = (level != ALL).then(|| level.clone());
@@ -2489,6 +2600,7 @@ mod tests {
             level: level.to_string(),
             category: category.to_string(),
             tool: "Opengrep".to_string(),
+            tool_uuid: "opengrep-uuid".to_string(),
             pattern: format!("{category}_rule"),
             line_text: Some(format!("// line {line}")),
         }
@@ -2655,6 +2767,7 @@ mod tests {
             level: "High".to_string(),
             category: "Security".to_string(),
             tool: "Opengrep".to_string(),
+            tool_uuid: "opengrep-uuid".to_string(),
             pattern: "Semgrep_rust.lang.security.unsafe-usage.unsafe-usage".to_string(),
             line_text: None,
         };
@@ -3116,5 +3229,263 @@ mod tests {
         assert_eq!(panel.issue_location(&rows[0].id), None);
         assert_eq!(panel.rows(3, 100).len(), 2);
         assert!(panel.rows(10, 5).is_empty());
+    }
+
+    fn pull_request(number: u32, title: &str, branch: &str) -> cloud::PullRequest {
+        cloud::PullRequest {
+            number,
+            title: title.to_string(),
+            author: "coledeb".to_string(),
+            status: "Open".to_string(),
+            updated: "2026-12-21T15:16:45Z".to_string(),
+            url: format!("https://github.com/paterschris/lathe/pull/{number}"),
+            head_commit: Some("1d7e32672214206b00b0b51fd8a8a0a51104915c".to_string()),
+            origin_branch: Some(branch.to_string()),
+            target_branch: Some("main".to_string()),
+            up_to_standards: Some(true),
+            new_issues: Some(0),
+            fixed_issues: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn pull_request_panel() -> Panel {
+        setup::set_window_folders(Vec::new());
+        cloud::set_projects_for_test(vec![project("/work/lathe", "lathe")]);
+        let mut panel = Panel {
+            mode: Mode::PullRequests,
+            ..Panel::default()
+        };
+        let failing = cloud::PullRequest {
+            up_to_standards: Some(false),
+            new_issues: Some(2),
+            delta_complexity: Some(91),
+            failed_gates: vec!["New issues: at most 0 allowed".to_string()],
+            ..pull_request(67, "Suggest edits away from the cursor", "edit-prediction")
+        };
+        pull_requests::set_for_test(
+            &mut panel,
+            "/work/lathe",
+            vec![
+                pull_request(66, "Release v1.32.0", "release/v1.32.0"),
+                failing,
+            ],
+            Some("edit-prediction"),
+        );
+        panel
+    }
+
+    fn pull_request_row_labels(panel: &Panel) -> Vec<String> {
+        panel
+            .pull_request_rows(0, 100)
+            .into_iter()
+            .map(|row| row.label)
+            .collect()
+    }
+
+    #[test]
+    fn pull_requests_wait_to_be_loaded() {
+        setup::set_window_folders(Vec::new());
+        cloud::set_projects_for_test(vec![project("/work/lathe", "lathe")]);
+        let panel = Panel {
+            mode: Mode::PullRequests,
+            ..Panel::default()
+        };
+        let texts = view_texts(&panel);
+        assert!(texts.contains(&"[pr-load]".to_string()), "{texts:#?}");
+
+        let mut without_token = project("/work/lathe", "lathe");
+        without_token.token = None;
+        cloud::set_projects_for_test(vec![without_token]);
+        let texts = view_texts(&panel);
+        assert!(
+            texts.iter().any(|text| text
+                .contains("'s pull requests on Codacy Cloud, set `CODACY_ACCOUNT_TOKEN`")),
+            "{texts:#?}"
+        );
+        cloud::set_projects_for_test(Vec::new());
+    }
+
+    #[test]
+    fn the_current_branchs_pull_request_comes_first_with_its_gates() {
+        let panel = pull_request_panel();
+        assert_eq!(
+            pull_request_row_labels(&panel),
+            vec![
+                "#67 Suggest edits away from the cursor",
+                "#66 Release v1.32.0"
+            ]
+        );
+        let rows = panel.pull_request_rows(0, 100);
+        assert_eq!(rows[0].icon.as_deref(), Some("x_circle:error"));
+        assert_eq!(rows[0].detail.as_deref(), Some("2 new · this branch"));
+        assert!(rows[0].selected, "the current branch's is selected");
+        assert_eq!(rows[0].menu[0].id, pull_requests::REANALYZE);
+        assert_eq!(rows[1].icon.as_deref(), Some("check:success"));
+        assert_eq!(rows[1].disclosure, Disclosure::Collapsed);
+
+        let texts = view_texts(&panel);
+        for expected in [
+            "#67 Suggest edits away from the cursor",
+            "coledeb · edit-prediction → main · checked out here · updated 2026-12-21",
+            "Not up to standards at 1d7e326",
+            "✗ New issues: at most 0 allowed",
+            "2 new issues · 0 fixed · complexity +91",
+            "[Open in Codacy](https://app.codacy.com/gh/paterschris/lathe/pull-requests/67/issues) \
+             · [Open on GitHub](https://github.com/paterschris/lathe/pull/67)",
+            "[pr-reanalyze]",
+        ] {
+            assert!(
+                texts.contains(&expected.to_string()),
+                "{expected}: {texts:#?}"
+            );
+        }
+        assert_eq!(panel.selected_pull_request(), Some(67));
+        cloud::set_projects_for_test(Vec::new());
+    }
+
+    #[test]
+    fn clicking_a_pull_request_shows_the_issues_it_adds() {
+        let mut panel = pull_request_panel();
+        // Not selected yet: the first click selects it and opens it.
+        assert!(panel.click_pull_request(66), "its issues need loading");
+        assert_eq!(panel.selected_pull_request(), Some(66));
+        assert_eq!(
+            pull_request_row_labels(&panel),
+            vec![
+                "#67 Suggest edits away from the cursor",
+                "#66 Release v1.32.0",
+                "Loading the issues it adds…",
+            ]
+        );
+        pull_requests::set_issues_for_test(
+            &mut panel,
+            "/work/lathe",
+            66,
+            Ok(cloud::PullRequestIssues {
+                analyzed: true,
+                issues: vec![
+                    cloud_issue("src/b.rs", 9, "Warning", "Complexity", "Too complex"),
+                    cloud_issue("src/a.rs", 4, "Error", "Security", "Unsafe"),
+                ],
+                total: 5,
+            }),
+        );
+        let rows = panel.pull_request_rows(0, 100);
+        let labels = rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                "#67 Suggest edits away from the cursor",
+                "#66 Release v1.32.0",
+                "Unsafe",
+                "Too complex",
+                "Showing the first 2 of 5. The rest are on Codacy.",
+            ]
+        );
+        assert_eq!(rows[2].detail.as_deref(), Some("src/a.rs:4"));
+        assert_eq!(
+            rows[2]
+                .menu
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Resolve with Agent…",
+                "Ignore Issue on Codacy…",
+                "Disable Pattern on Codacy…",
+                "View File",
+                "Ignore File on Codacy…",
+            ]
+        );
+        assert_eq!(
+            panel.pull_request_issue_location(&rows[2].id),
+            Some(("/work/lathe/src/a.rs".to_string(), 4))
+        );
+        // #66 isn't checked out: the local file may not match, and an agent
+        // would edit the wrong branch.
+        let notice = panel.not_checked_out_notice(&rows[2].id).expect("a notice");
+        assert!(notice.contains("Check out `release/v1.32.0`"), "{notice}");
+        let refused = panel
+            .pull_request_issue_thread(&rows[2].id)
+            .expect("an answer")
+            .err()
+            .expect("refused");
+        assert!(
+            refused.contains("Check out release/v1.32.0 first"),
+            "{refused}"
+        );
+        assert!(rows[4].disabled);
+
+        // #67 is: its issues open as they are and go to an agent.
+        pull_requests::set_issues_for_test(
+            &mut panel,
+            "/work/lathe",
+            67,
+            Ok(cloud::PullRequestIssues {
+                analyzed: true,
+                issues: vec![cloud_issue("src/c.rs", 2, "Error", "Security", "Leak")],
+                total: 1,
+            }),
+        );
+        assert!(!panel.toggle_pull_request(67), "already loaded");
+        let current = "pr-issue:67:0";
+        assert_eq!(panel.not_checked_out_notice(current), None);
+        let thread = panel
+            .pull_request_issue_thread(current)
+            .expect("an answer")
+            .expect("a thread");
+        assert!(thread.prompt.contains("src/c.rs"), "{}", thread.prompt);
+        assert!(thread.prompt.contains("1d7e326"), "{}", thread.prompt);
+        assert!(!panel.toggle_pull_request(67), "closing it");
+
+        // A second click on the selected one closes it, with nothing to load.
+        assert!(!panel.click_pull_request(66));
+        assert_eq!(pull_request_row_labels(&panel).len(), 2);
+        // Reopening reuses what was loaded.
+        assert!(!panel.toggle_pull_request(66));
+        assert_eq!(pull_request_row_labels(&panel).len(), 5);
+
+        // The filter matches numbers, titles, authors and branches.
+        panel.filter = "release/".to_string();
+        panel.rebuild_pull_request_rows();
+        assert_eq!(pull_request_row_labels(&panel)[0], "#66 Release v1.32.0");
+        panel.filter = "#67".to_string();
+        panel.rebuild_pull_request_rows();
+        assert_eq!(
+            pull_request_row_labels(&panel),
+            vec!["#67 Suggest edits away from the cursor"]
+        );
+        cloud::set_projects_for_test(Vec::new());
+    }
+
+    #[test]
+    fn a_pull_request_codacy_has_not_analyzed_says_so() {
+        let mut panel = pull_request_panel();
+        assert!(panel.toggle_pull_request(67));
+        pull_requests::set_issues_for_test(
+            &mut panel,
+            "/work/lathe",
+            67,
+            Ok(cloud::PullRequestIssues::default()),
+        );
+        assert_eq!(
+            pull_request_row_labels(&panel)[1],
+            "Codacy hasn't analyzed its latest commit yet."
+        );
+        pull_requests::set_issues_for_test(
+            &mut panel,
+            "/work/lathe",
+            67,
+            Err("Codacy is rate limiting requests.".to_string()),
+        );
+        assert_eq!(
+            pull_request_row_labels(&panel)[1],
+            "Codacy is rate limiting requests."
+        );
+        cloud::set_projects_for_test(Vec::new());
     }
 }
