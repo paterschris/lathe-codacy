@@ -3,7 +3,8 @@
 Runs [Codacy CLI](https://github.com/codacy/codacy-cli-v2) on files when you
 open and save them, and shows what it finds as diagnostics: inline, in the
 gutter, and in the project diagnostics panel. Its Codacy panel lists them,
-and can also list the repository's open issues on Codacy Cloud as a backlog.
+and can also list the repository's open issues on Codacy Cloud as a backlog,
+and its pull requests with their quality gates.
 Lathe only: the panel and the Analyze Modified command use Lathe's extension
 API.
 
@@ -81,6 +82,34 @@ haven't touched.
   its file at that line, or **Open in Codacy** to go to the repository there.
 - It loads when you switch to Codacy Cloud and when you click Refresh, never
   in the background.
+
+## Pull requests
+
+Switch the panel to **Pull Requests** to see the repository's open (or
+merged) pull requests as Codacy sees them. It uses the same
+`CODACY_ACCOUNT_TOKEN` as the Cloud view.
+
+- Each row shows whether the pull request is up to standards, failing,
+  being analyzed or not analyzed, and how many issues it adds. The pull
+  request for the branch you have checked out comes first and starts
+  selected.
+- Click a pull request for its details: the quality gates it fails, its
+  issue, complexity and duplication changes, links to it on Codacy and on
+  GitHub, GitLab or Bitbucket, and **Reanalyze**, which has Codacy analyze its
+  latest commit again. Right-clicking it offers the same. Click Refresh a
+  minute or two later for the result.
+- Expand a pull request to load the issues it adds. Right-click one for what
+  Codacy's pull request page offers: **Ignore Issue on Codacy…** (with a
+  reason), **Disable Pattern on Codacy…**, **View File** and **Ignore File on
+  Codacy…**, plus **Resolve with Agent…**. Disabling a pattern that a coding
+  standard turns on isn't possible per repository; the panel names the
+  standard to change instead. A repository with a Codacy configuration file
+  (such as `.codacy.yml`) takes ignored files only from that file, under
+  `exclude_paths`.
+- Clicking an issue opens its file at that line. If the pull request's branch
+  isn't checked out, your copy of the file may differ from the pull request's,
+  so the panel says so; **Resolve with Agent…** asks you to check the branch
+  out first, since the agent edits the files on disk.
 
 ## Resolving issues with an agent
 
