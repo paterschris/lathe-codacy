@@ -89,6 +89,11 @@ Switch the panel to **Pull Requests** to see the repository's open (or
 merged) pull requests as Codacy sees them. It uses the same
 `CODACY_ACCOUNT_TOKEN` as the Cloud view.
 
+Codacy lists every closed pull request as merged, including ones closed
+without merging. For public GitHub repositories the panel asks GitHub which
+were merged (no token needed) and leaves the others out. Elsewhere it shows
+Codacy's list as is, with a note saying so.
+
 - Each row shows whether the pull request is up to standards, failing,
   being analyzed or not analyzed, and how many issues it adds. The pull
   request for the branch you have checked out comes first and starts

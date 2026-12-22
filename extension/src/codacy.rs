@@ -1,5 +1,6 @@
 mod agent;
 mod cloud;
+mod git_host;
 mod panel;
 mod setup;
 

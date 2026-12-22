@@ -71,6 +71,9 @@ pub(super) struct PullRequestsState {
     /// The issues each pull request adds, loaded when it's first expanded.
     issues: BTreeMap<u32, Result<cloud::PullRequestIssues, String>>,
     rows: Vec<PullRequestRow>,
+    /// Why the Merged list may also hold pull requests closed without
+    /// merging, when the Git host couldn't say which were merged.
+    merged_note: Option<String>,
 }
 
 impl PullRequestsState {
@@ -331,6 +334,11 @@ impl Panel {
         }
         if state.loaded.is_none() {
             return;
+        }
+        if wanted == cloud::PullRequestState::Merged
+            && let Some(note) = &state.merged_note
+        {
+            view.text(note, TextStyle::Muted);
         }
         if let Some(pull_request) = state.selected.and_then(|number| state.find(number)) {
             self.pull_request_details(view, &project, state, pull_request);
@@ -702,6 +710,13 @@ pub(super) fn load_pull_requests(panel: &mut Panel, force: bool) {
     let state = panel.pull_requests.entry(project.root.clone()).or_default();
     let reload = match result {
         Ok((pull_requests, total)) => {
+            let (pull_requests, total, merged_note) = match wanted {
+                cloud::PullRequestState::Open => (pull_requests, total, None),
+                cloud::PullRequestState::Merged => {
+                    only_merged(pull_requests, total, &project.repository)
+                }
+            };
+            state.merged_note = merged_note;
             state.set_pull_requests(pull_requests, total, current_branch);
             state.expanded.iter().copied().collect::<Vec<_>>()
         }
@@ -717,6 +732,55 @@ pub(super) fn load_pull_requests(panel: &mut Panel, force: bool) {
         load_pull_request_issues(panel, number);
     }
     panel.rebuild_pull_request_rows();
+}
+
+/// Codacy's "merged" pull requests are all its closed ones, merged or not.
+/// Drops the ones GitHub says were closed without merging, and the total
+/// with them. Returns why closed ones may remain when GitHub couldn't say.
+fn only_merged(
+    pull_requests: Vec<cloud::PullRequest>,
+    total: u64,
+    repository: &cloud::Repository,
+) -> (Vec<cloud::PullRequest>, u64, Option<String>) {
+    match crate::git_host::closed_pull_requests_merged(repository) {
+        Some(Ok(merged)) => {
+            let (kept, dropped) = keep_merged(pull_requests, &merged);
+            (kept, total.saturating_sub(dropped as u64), None)
+        }
+        Some(Err(why)) => (
+            pull_requests,
+            total,
+            Some(format!(
+                "Codacy doesn't say which closed pull requests were merged, and {why}, so \
+                 ones closed without merging show here too."
+            )),
+        ),
+        None => (
+            pull_requests,
+            total,
+            Some(
+                "Codacy doesn't say which closed pull requests were merged, so ones closed \
+                 without merging show here too."
+                    .to_string(),
+            ),
+        ),
+    }
+}
+
+/// Keeps the pull requests `merged` doesn't say were closed without merging,
+/// and counts the rest. One it doesn't mention (older than GitHub's page) is
+/// kept, since it can't be ruled out.
+fn keep_merged(
+    pull_requests: Vec<cloud::PullRequest>,
+    merged: &BTreeMap<u32, bool>,
+) -> (Vec<cloud::PullRequest>, usize) {
+    let before = pull_requests.len();
+    let kept = pull_requests
+        .into_iter()
+        .filter(|pull_request| merged.get(&pull_request.number) != Some(&false))
+        .collect::<Vec<_>>();
+    let dropped = before - kept.len();
+    (kept, dropped)
 }
 
 /// Loads the issues pull request `number` adds.
@@ -1025,4 +1089,35 @@ pub(super) fn set_issues_for_test(
         state.issues.insert(number, issues);
     }
     panel.rebuild_pull_request_rows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_keeps_only_what_github_does_not_rule_out() {
+        let pull_request = |number| cloud::PullRequest {
+            number,
+            ..Default::default()
+        };
+        let merged = BTreeMap::from([(70, false), (69, true), (67, true)]);
+        let (kept, dropped) = keep_merged(
+            vec![
+                pull_request(70),
+                pull_request(69),
+                pull_request(67),
+                pull_request(12),
+            ],
+            &merged,
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|pull_request| pull_request.number)
+                .collect::<Vec<_>>(),
+            vec![69, 67, 12],
+            "#70 was closed without merging; #12 is older than GitHub's page"
+        );
+        assert_eq!(dropped, 1);
+    }
 }

@@ -318,7 +318,7 @@ fn parse_remote_url(url: &str) -> Option<Repository> {
     })
 }
 
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     segment
         .bytes()
         .map(|byte| match byte {
