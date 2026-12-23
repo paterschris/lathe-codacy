@@ -3397,6 +3397,7 @@ mod tests {
                 "Resolve with Agent…",
                 "Ignore Issue on Codacy…",
                 "Disable Pattern on Codacy…",
+                "View in Pull Request",
                 "View File",
                 "Ignore File on Codacy…",
             ]

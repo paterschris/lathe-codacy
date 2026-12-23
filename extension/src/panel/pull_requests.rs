@@ -19,6 +19,7 @@ pub(super) const PULL_REQUEST_ISSUE_ROW_PREFIX: &str = "pr-issue:";
 pub(super) const REANALYZE: &str = "pr-reanalyze";
 const DISABLE_PATTERN: &str = "disable-pattern";
 const VIEW_FILE: &str = "view-file";
+const VIEW_IN_PULL_REQUEST: &str = "view-in-pull-request";
 const IGNORE_FILE: &str = "ignore-file";
 const IGNORED_FROM_LATHE: &str = "Ignored from the Codacy panel in Lathe";
 
@@ -29,6 +30,7 @@ fn pull_request_issue_menu() -> Vec<MenuEntry> {
         (RESOLVE_ISSUE, "Resolve with Agent…"),
         (IGNORE_ISSUE, "Ignore Issue on Codacy…"),
         (DISABLE_PATTERN, "Disable Pattern on Codacy…"),
+        (VIEW_IN_PULL_REQUEST, "View in Pull Request"),
         (VIEW_FILE, "View File"),
         (IGNORE_FILE, "Ignore File on Codacy…"),
     ]
@@ -863,17 +865,56 @@ fn confirm(question: &str, action: &str, consequence: &str) -> Result<bool, Stri
 /// request's branch isn't checked out, the panel says the line may be off
 /// first.
 pub(super) fn issue_clicked(panel: &mut Panel, row_id: &str) -> lathe::Result<()> {
+    if panel.not_checked_out_notice(row_id).is_some() {
+        return open_in_pull_request(panel, row_id);
+    }
     let Some((abs_path, line)) = panel.pull_request_issue_location(row_id) else {
         return Ok(());
     };
-    let notice = panel
-        .not_checked_out_notice(row_id)
-        .map(|notice| (notice, Tone::Warning));
-    if notice.is_some() || panel.notice.is_some() {
-        panel.notice = notice;
+    if panel.notice.take().is_some() {
         redraw(panel)?;
     }
     lathe::open_location(&abs_path, Some(line), None)
+}
+
+/// Opens the issue's pull request in Lathe's pull request view, scrolled to
+/// the issue, where the file is the pull request's version. Failing that,
+/// the panel says why and opens the local file.
+fn open_in_pull_request(panel: &mut Panel, row_id: &str) -> lathe::Result<()> {
+    let Some((project, number, path, line)) =
+        panel
+            .pull_request_issue(row_id)
+            .map(|(project, pull_request, issue)| {
+                (
+                    project,
+                    pull_request.number,
+                    issue.file_path.clone(),
+                    issue.line,
+                )
+            })
+    else {
+        return Ok(());
+    };
+    match lathe::open_pull_request(&project.root, number, Some(&path), Some(line)) {
+        Ok(()) => {
+            if panel.notice.take().is_some() {
+                redraw(panel)?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            panel.notice = Some((
+                format!(
+                    "Couldn't open #{number} in Lathe ({error}), so this is your branch's \
+                     version of the file; Codacy's line may point somewhere else."
+                ),
+                Tone::Warning,
+            ));
+            redraw(panel)?;
+            let abs_path = format!("{}/{path}", project.root.trim_end_matches('/'));
+            lathe::open_location(&abs_path, Some(line), None)
+        }
+    }
 }
 
 /// Runs menu entry `entry` of pull request issue row `row_id`.
@@ -908,7 +949,11 @@ pub(super) fn issue_menu_chosen(panel: &mut Panel, row_id: &str, entry: &str) ->
                 ),
             },
         },
-        VIEW_FILE => return issue_clicked(panel, row_id),
+        VIEW_IN_PULL_REQUEST => return open_in_pull_request(panel, row_id),
+        VIEW_FILE => {
+            let path = format!("{}/{}", project.root.trim_end_matches('/'), issue.file_path);
+            return lathe::open_location(&path, Some(issue.line), None);
+        }
         IGNORE_ISSUE => {
             let reason = match ask_ignore_reason(1) {
                 Ok(Some(reason)) => reason,
